@@ -5116,7 +5116,7 @@ struct SnowmanInfo {
     static let defaultRadii: [CGFloat] = [34, 26, 19]
 }
 
-/// Finds other Macs running WinterIsComing on the same network and passes snowballs back and forth.
+/// Finds other Macs running Snowgody on the same network and passes snowballs back and forth.
 /// Each throw is one small JSON message over its own TCP connection; anything odd that arrives is ignored.
 final class SnowNet {
     static let type = "_winterball._tcp"
@@ -5277,7 +5277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        print("❄︎ WinterIsComing started (snowmen speak in their role's voice)")
+        print("❄︎ Snowgody started (snowmen speak in their role's voice)")
         UserDefaults.standard.register(defaults: ["frost": true, "fights": true])
         buildWindows()
 
@@ -5537,7 +5537,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "❄︎"
+        // A bigger snowflake than the menu bar's default text size, nudged down to stay centered
+        statusItem.button?.attributedTitle = NSAttributedString(string: "❄︎", attributes: [
+            .font: NSFont.systemFont(ofSize: 19),
+            .baselineOffset: -1.5,
+        ])
         let menu = NSMenu()
 
         pauseItem = NSMenuItem(title: "Pause Snow", action: #selector(togglePause), keyEquivalent: "p")
@@ -5640,7 +5644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A small how-to-play note: the app has no window or Dock icon, so this is where people learn the tricks
     @objc func showGuide() {
         let alert = NSAlert()
-        alert.messageText = "Welcome to WinterIsComing ❄️"
+        alert.messageText = "Welcome to Snowgody ❄️"
         alert.informativeText = "It's snowing on your desktop! Here's what you can do:"
         let text = """
         ⚪  Roll a snowball: slide your mouse sideways over snow

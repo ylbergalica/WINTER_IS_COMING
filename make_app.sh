@@ -1,21 +1,21 @@
 #!/bin/zsh
-# Package WinterIsComing into a double-clickable Mac app + a zip ready for GitHub Releases.
+# Package Snowgody into a double-clickable Mac app + a zip ready for GitHub Releases.
 # Usage: zsh make_app.sh [version]        e.g.  zsh make_app.sh 1.0
 set -e
 cd "$(dirname "$0")"
 
 VERSION="${1:-1.0}"
-APP="dist/WinterIsComing.app"
-ZIP="dist/WinterIsComing-mac-v${VERSION}.zip"
+APP="dist/Snowgody.app"
+ZIP="dist/Snowgody-mac-v${VERSION}.zip"
 
-echo "❄︎ Building WinterIsComing ${VERSION}…"
+echo "❄︎ Building Snowgody ${VERSION}…"
 rm -rf dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist/tmp
 
 # 1. Universal binary: runs on both Apple silicon and Intel Macs
 swiftc -O -target arm64-apple-macos12  WinterIsComing.swift -o dist/tmp/WinterIsComing-arm64
 swiftc -O -target x86_64-apple-macos12 WinterIsComing.swift -o dist/tmp/WinterIsComing-x86_64
-lipo -create dist/tmp/WinterIsComing-arm64 dist/tmp/WinterIsComing-x86_64 -output "$APP/Contents/MacOS/WinterIsComing"
+lipo -create dist/tmp/WinterIsComing-arm64 dist/tmp/WinterIsComing-x86_64 -output "$APP/Contents/MacOS/Snowgody"
 
 # 2. App icon (from assets/icon.png)
 ICONSET=dist/tmp/AppIcon.iconset
@@ -32,10 +32,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key>               <string>WinterIsComing</string>
-  <key>CFBundleDisplayName</key>        <string>WinterIsComing</string>
+  <key>CFBundleName</key>               <string>Snowgody</string>
+  <key>CFBundleDisplayName</key>        <string>Snowgody</string>
   <key>CFBundleIdentifier</key>         <string>io.github.yike-shi.winteriscoming</string>
-  <key>CFBundleExecutable</key>         <string>WinterIsComing</string>
+  <key>CFBundleExecutable</key>         <string>Snowgody</string>
   <key>CFBundleIconFile</key>           <string>AppIcon</string>
   <key>CFBundlePackageType</key>        <string>APPL</string>
   <key>CFBundleShortVersionString</key> <string>${VERSION}</string>
@@ -43,7 +43,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key>     <string>12.0</string>
   <key>LSUIElement</key>                <true/>
   <key>NSHighResolutionCapable</key>    <true/>
-  <key>NSLocalNetworkUsageDescription</key> <string>WinterIsComing looks for friends on your network so you can throw snowballs at each other.</string>
+  <key>NSLocalNetworkUsageDescription</key> <string>Snowgody looks for friends on your network so you can throw snowballs at each other.</string>
   <key>NSBonjourServices</key>          <array><string>_winterball._tcp</string></array>
 </dict>
 </plist>
