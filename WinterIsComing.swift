@@ -5250,150 +5250,210 @@ final class OverlayWindow: NSPanel {
 
 // MARK: - Christmas music
 
-/// An upbeat sleigh-ride "Jingle Bells" (public domain, 1857) that loops in the background.
-/// It's synthesized here at startup, so the app needs no sound files.
+/// A chord for one bar: the low bass note, the bass note for the "pah" (usually the fifth), and the chord itself
+struct Chord {
+    let bass: Int, fifth: Int, notes: [Int]
+    static let C  = Chord(bass: 48, fifth: 43, notes: [60, 64, 67])
+    static let F  = Chord(bass: 41, fifth: 48, notes: [60, 65, 69])
+    static let G  = Chord(bass: 43, fifth: 50, notes: [59, 62, 67])
+    static let D  = Chord(bass: 50, fifth: 45, notes: [62, 66, 69])
+    static let E  = Chord(bass: 52, fifth: 47, notes: [64, 68, 71])
+    static let Am = Chord(bass: 45, fifth: 52, notes: [60, 64, 69])
+    static let Dm = Chord(bass: 50, fifth: 45, notes: [62, 65, 69])
+}
+
+/// One carol, written out in C. Melody notes are MIDI numbers (60 = middle C, -1 = rest) with lengths in beats.
+struct Carol {
+    let name: String
+    let tempo: Double                  // beats per minute
+    let beatsPerBar: Int               // 4, or 3 for a waltz
+    let melody: [(Int, Double)]
+    let bars: [Chord]
+    let fills: [(bar: Int, beat: Double)]   // where a chime run fills a held note
+    let pluck: Float                   // how loud the plucked lead is
+    let glock: Float                   // how loud the glockenspiel is
+
+    /// All carols here are public domain
+    static let all: [Carol] = [jingleBells, deckTheHalls, weWishYou]
+
+    static let jingleBells: Carol = {
+        let G4 = 67, A4 = 69, B4 = 71, C = 72, D = 74, E = 76, F = 77, G = 79, A = 81
+        let dashing: [(Int, Double)] = [(G4,1),(E,1),(D,1),(C,1)]
+        let verse: [(Int, Double)] = dashing + [(G4,3),(G4,0.5),(G4,0.5)] + dashing + [(A4,4)]
+            + [(A4,1),(F,1),(E,1),(D,1), (B4,4), (G,1),(G,1),(F,1),(D,1), (E,4)]
+            + dashing + [(G4,4)] + dashing + [(A4,3),(A4,1)]
+            + [(A4,1),(F,1),(E,1),(D,1), (G,1),(G,1),(G,1),(G,1), (A,1),(G,1),(F,1),(D,1), (C,2),(G,2)]
+        let jingle: [(Int, Double)] = [(E,1),(E,1),(E,2), (E,1),(E,1),(E,2), (E,1),(G,1),(C,1.5),(D,0.5), (E,4)]
+        let middle: [(Int, Double)] = [(F,1),(F,1),(F,1.5),(F,0.5), (F,1),(E,1),(E,1),(E,0.5),(E,0.5)]
+        let chorus = jingle + middle + [(E,1),(D,1),(D,1),(E,1), (D,2),(G,2)]
+                   + jingle + middle + [(G,1),(G,1),(F,1),(D,1), (C,4)]
+        let verseBars: [Chord] = [.C,.C,.C,.F, .Dm,.G,.G,.C, .C,.C,.C,.F, .Dm,.G,.G,.C]
+        let chorusBars: [Chord] = [.C,.C,.C,.C, .F,.C,.G,.G, .C,.C,.C,.C, .F,.C,.G,.C]
+        return Carol(name: "Jingle Bells", tempo: 184, beatsPerBar: 4, melody: verse + chorus,
+                     bars: verseBars + chorusBars,
+                     fills: [(3,1),(5,1),(7,1),(9,1),(19,1),(23,1),(27,1),(31,1)], pluck: 0.28, glock: 0.07)
+    }()
+
+    static let deckTheHalls: Carol = {
+        let B4 = 71, C = 72, D = 74, E = 76, F = 77, Fs = 78, G = 79, A = 81, B = 83, C6 = 84
+        let deck: [(Int, Double)] = [(G,1.5),(F,0.5),(E,1),(D,1), (C,1),(D,1),(E,1),(C,1)]
+        let falala: [(Int, Double)] = [(D,0.5),(E,0.5),(F,0.5),(D,0.5),(E,1.5),(D,0.5), (C,1),(B4,1),(C,2)]
+        let tune = deck + falala + deck + falala
+            + [(D,1.5),(E,0.5),(F,1),(D,1), (E,1.5),(F,0.5),(G,1),(D,1),
+               (E,0.5),(Fs,0.5),(G,1),(A,0.5),(B,0.5),(C6,1), (B,1),(A,1),(G,2)]
+            + deck + [(A,0.5),(A,0.5),(A,0.5),(A,0.5),(G,1.5),(F,0.5), (E,1),(D,1),(C,2)]
+        let bars: [Chord] = [.C,.C,.G,.C, .C,.C,.G,.C, .G,.C,.D,.G, .C,.C,.F,.C]
+        let fills = [3, 7, 11, 15].map { (bar: $0, beat: 2.0) }
+        return Carol(name: "Deck the Halls", tempo: 168, beatsPerBar: 4, melody: tune + tune, bars: bars + bars,
+                     fills: fills + fills.map { (bar: $0.bar + 16, beat: $0.beat) }, pluck: 0.16, glock: 0.13)
+    }()
+
+    static let weWishYou: Carol = {
+        let G4 = 67, A4 = 69, B4 = 71, C = 72, D = 74, E = 76, F = 77
+        let wish: [(Int, Double)] = [(C,1),(C,0.5),(D,0.5),(C,0.5),(B4,0.5), (A4,1),(A4,1),(A4,1),
+                                     (D,1),(D,0.5),(E,0.5),(D,0.5),(C,0.5), (B4,1),(G4,1),(G4,1),
+                                     (E,1),(E,0.5),(F,0.5),(E,0.5),(D,0.5), (C,1),(A4,1),(G4,0.5),(G4,0.5),
+                                     (A4,1),(D,1),(B4,1)]
+        let pickup: [(Int, Double)] = [(-1,2),(G4,1)]
+        let tune = pickup + wish + [(C,2),(G4,1)] + wish + [(C,2),(G4,1)] + wish + [(C,3)]
+        let bars: [Chord] = [.C,.F,.D,.G, .E,.Am,.G,.C]
+        return Carol(name: "We Wish You a Merry Christmas", tempo: 176, beatsPerBar: 3, melody: tune,
+                     bars: [.C] + bars + bars + bars, fills: [(8,1),(16,1),(24,1)], pluck: 0.26, glock: 0.09)
+    }()
+}
+
+/// Upbeat sleigh-ride arrangements of public-domain carols, playing one after another in the background.
+/// Each pass through the medley moves to a new key, so it's a good while before anything repeats exactly.
+/// Everything is synthesized here, so the app needs no sound files.
 final class ChristmasMusic {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private var buffer: AVAudioPCMBuffer?
+    private let queue = DispatchQueue(label: "christmas-music")   // songs are rendered here, off the main thread
+    private static let rate = 32000.0
+    private let format = AVAudioFormat(standardFormatWithSampleRate: ChristmasMusic.rate, channels: 1)!
     private(set) var playing = false
 
-    static let tempo = 184.0             // beats per minute: lively, like a sleigh ride
-    static let volume: Float = 0.35      // quiet enough to work to
+    private let lock = NSLock()
+    private var _generation = 0      // bumped on stop, so callbacks from before the stop are ignored
+    private var generation: Int { lock.lock(); defer { lock.unlock() }; return _generation }
+    // Only touched on `queue`
+    private var nextIndex = 0        // next song to render, counting through the endless medley
+    private var nowPlaying = 0       // the song that's currently audible
+
+    static let volume: Float = 0.35  // quiet enough to work to
+    static let keys = [0, 2, -3, 3]  // key change for each pass through the medley
 
     init() {
         engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
         // The engine stops when the output changes (headphones plugged in, Bluetooth speaker…): start it again
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                queue: .main) { [weak self] _ in
             guard let self = self, self.playing else { return }
-            self.playing = false
+            self.stop()
             self.play()
         }
     }
 
     func play() {
         guard !playing else { return }
-        if buffer == nil { buffer = Self.render() }
-        guard let buf = buffer else { return }
-        engine.connect(player, to: engine.mainMixerNode, format: buf.format)
         player.volume = Self.volume
         do { try engine.start() } catch { print("❄︎ Music couldn't start: \(error)"); return }
-        player.stop()
-        player.scheduleBuffer(buf, at: nil, options: .loops)
         player.play()
         playing = true
+        queue.async {
+            self.nextIndex = self.nowPlaying          // pick up with the song that was interrupted
+            let gen = self.generation
+            self.scheduleNext(gen)                    // keep one song queued behind the one playing,
+            self.scheduleNext(gen)                    // so there's never a gap
+        }
     }
 
     func stop() {
         guard playing else { return }
+        lock.lock(); _generation += 1; lock.unlock()
         player.stop()
         engine.stop()
         playing = false
     }
 
-    // MIDI note numbers and lengths in beats. Melody in C major, an octave up so it sparkles.
-    private static let melody: [(Int, Double)] = {
-        let E = 76, F = 77, G = 79, C = 72, D = 74
-        let jingle: [(Int, Double)] = [(E,1),(E,1),(E,2), (E,1),(E,1),(E,2), (E,1),(G,1),(C,1.5),(D,0.5), (E,4)]
-        let middle: [(Int, Double)] = [(F,1),(F,1),(F,1.5),(F,0.5), (F,1),(E,1),(E,1),(E,0.5),(E,0.5)]
-        return jingle + middle + [(E,1),(D,1),(D,1),(E,1), (D,2),(G,2)]
-             + jingle + middle + [(G,1),(G,1),(F,1),(D,1), (C,4)]
-    }()
-    // The chord of each bar: C C C C | F C G G | C C C C | F C G C
-    private static let bars: [(bass: Int, fifth: Int, chord: [Int])] = {
-        let C = (bass: 48, fifth: 43, chord: [60, 64, 67])
-        let F = (bass: 41, fifth: 48, chord: [60, 65, 69])
-        let G = (bass: 43, fifth: 50, chord: [59, 62, 67])
-        return [C,C,C,C, F,C,G,G, C,C,C,C, F,C,G,C]
-    }()
+    private func scheduleNext(_ gen: Int) {
+        guard gen == generation else { return }
+        let index = nextIndex
+        nextIndex += 1
+        let carols = Carol.all
+        let carol = carols[index % carols.count]
+        let key = Self.keys[(index / carols.count) % Self.keys.count]
+        guard let buf = render(carol, transpose: key), gen == generation else { return }   // stopped while rendering
+        player.scheduleBuffer(buf) { [weak self] in
+            guard let self = self else { return }
+            self.queue.async {
+                guard gen == self.generation else { return }
+                self.nowPlaying = index + 1
+                self.scheduleNext(gen)
+            }
+        }
+    }
 
-    /// Plays every part into one looping buffer: bright bell melody, an oom-pah bass and chords
-    /// bouncing on the off-beats, and sleigh bells shaking on every eighth note
-    static func render() -> AVAudioPCMBuffer? {
-        let rate = 44100.0
-        let beat = 60.0 / tempo
-        let totalBeats = Double(bars.count * 4)
-        let frames = Int(totalBeats * beat * rate)
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
-              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+    /// Plays every part of one carol into a buffer: plucked melody doubled by a glockenspiel, chime runs,
+    /// an oom-pah bass and chords, sleigh bells on every eighth note and a soft kick drum
+    private func render(_ song: Carol, transpose: Int) -> AVAudioPCMBuffer? {
+        let rate = Self.rate
+        let beat = 60.0 / song.tempo
+        let bpb = song.beatsPerBar
+        let totalBeats = Double(song.bars.count * bpb)
+        let songFrames = Int(totalBeats * beat * rate)
+        let frames = songFrames + Int(0.4 * rate)      // let the last notes ring a moment before the next song
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
               let out = buf.floatChannelData?[0] else { return nil }
         buf.frameLength = AVAudioFrameCount(frames)
         for i in 0..<frames { out[i] = 0 }
 
-        /// One plucked note: quick attack, bright overtones that fade faster than the body
-        func note(_ midi: Int, at startBeat: Double, gain: Float, decay: Double, bright: Double) {
-            let f = 440.0 * pow(2.0, Double(midi - 69) / 12.0)
-            let start = Int(startBeat * beat * rate)
-            let length = min(Int(decay * 5 * rate), frames)
-            for n in 0..<length {
+        func add(_ i: Int, _ v: Double, _ gain: Float) { if i < frames { out[i] += gain * Float(v) } }
+        func freq(_ midi: Int) -> Double { 440.0 * pow(2.0, Double(midi + transpose - 69) / 12.0) }
+
+        /// A plucked note: quick attack, bright overtones that fade faster than the body
+        func pluck(_ midi: Int, at startBeat: Double, gain: Float, decay: Double, bright: Double) {
+            let f = freq(midi), start = Int(startBeat * beat * rate)
+            for n in 0..<Int(decay * 5 * rate) {
                 let t = Double(n) / rate
-                let env = min(t / 0.002, 1) * exp(-t / decay)
                 let w = 2 * Double.pi * f * t
                 let s = sin(w)
                     + bright * 0.6 * sin(2 * w) * exp(-t / (decay * 0.5))
                     + bright * 0.35 * sin(3 * w) * exp(-t / (decay * 0.3))
                     + bright * 0.2 * sin(4.02 * w) * exp(-t / (decay * 0.2))
-                out[(start + n) % frames] += gain * Float(env * s)   // wrap around, so the loop is seamless
+                add(start + n, min(t / 0.002, 1) * exp(-t / decay) * s, gain)
+            }
+        }
+
+        /// A struck metal bell (glockenspiel / chime): partials that aren't whole multiples make it ring like a bell
+        let partials: [(ratio: Double, amp: Double, fade: Double)] = [(1, 1, 1), (2.76, 0.45, 0.45), (5.40, 0.25, 0.25), (8.93, 0.12, 0.15)]
+        func bell(_ midi: Int, at startBeat: Double, gain: Float, decay: Double) {
+            let f = freq(midi), start = Int(startBeat * beat * rate)
+            let ps = partials.filter { f * $0.ratio < rate * 0.45 }
+            for n in 0..<Int(decay * 5 * rate) {
+                let t = Double(n) / rate
+                var s = 0.0
+                for p in ps { s += p.amp * sin(2 * Double.pi * f * p.ratio * t) * exp(-t / (decay * p.fade)) }
+                add(start + n, min(t / 0.001, 1) * s, gain)
             }
         }
 
         /// One shake of sleigh bells: a burst of high, slightly out-of-tune jingles plus a hiss
         var seed: UInt32 = 12345
         func noise() -> Double { seed = seed &* 1664525 &+ 1013904223; return Double(seed >> 8) / 8388608.0 - 1 }
-        let jingles = [5200.0, 6350.0, 7480.0, 8900.0, 10300.0]
+        let jingles = [5200.0, 6350.0, 7480.0, 8900.0, 10300.0].filter { $0 < rate * 0.45 }
         func bells(at startBeat: Double, gain: Float) {
             let start = Int(startBeat * beat * rate)
-            let length = Int(0.12 * rate)
             var prev = 0.0
-            for n in 0..<length {
+            for n in 0..<Int(0.12 * rate) {
                 let t = Double(n) / rate
-                let env = min(t / 0.003, 1) * exp(-t / 0.035)
                 var s = 0.0
                 for (k, f) in jingles.enumerated() { s += sin(2 * Double.pi * f * t + Double(k)) }
                 let x = noise()
-                let hiss = x - prev                 // crude high-pass: keeps only the bright part of the noise
+                let hiss = x - prev                     // crude high-pass: keeps only the bright part of the noise
                 prev = x
-                out[(start + n) % frames] += gain * Float(env * (0.12 * s + 0.5 * hiss))
-            }
-        }
-
-        // Melody
-        var b = 0.0
-        for (m, len) in melody {
-            note(m, at: b, gain: 0.28, decay: min(0.35, len * beat * 0.9), bright: 1)
-            b += len
-        }
-        // Oom-pah: bass on beats 1 and 3, a short chord on 2 and 4
-        for (i, bar) in bars.enumerated() {
-            let b0 = Double(i * 4)
-            note(bar.bass, at: b0, gain: 0.30, decay: 0.22, bright: 0.5)
-            note(bar.fifth, at: b0 + 2, gain: 0.26, decay: 0.22, bright: 0.5)
-            for c in bar.chord {
-                note(c, at: b0 + 1, gain: 0.07, decay: 0.12, bright: 0.8)
-                note(c, at: b0 + 3, gain: 0.07, decay: 0.12, bright: 0.8)
-            }
-        }
-        // Sleigh bells on every eighth note, louder on the off-beats
-        for e in 0..<Int(totalBeats * 2) {
-            let onBackbeat = e % 4 == 2
-            bells(at: Double(e) / 2, gain: onBackbeat ? 0.16 : (e % 2 == 1 ? 0.07 : 0.10))
-        }
-
-        /// A struck metal bell (glockenspiel / chime): partials that aren't whole multiples, which is what makes it ring like a bell
-        func bell(_ midi: Int, at startBeat: Double, gain: Float, decay: Double) {
-            let f = 440.0 * pow(2.0, Double(midi - 69) / 12.0)
-            let start = Int(startBeat * beat * rate)
-            let length = min(Int(decay * 5 * rate), frames)
-            let partials: [(ratio: Double, amp: Double, fade: Double)] = [(1, 1, 1), (2.76, 0.45, 0.45), (5.40, 0.25, 0.25), (8.93, 0.12, 0.15)]
-            for n in 0..<length {
-                let t = Double(n) / rate
-                let attack = min(t / 0.001, 1)
-                var s = 0.0
-                for p in partials where f * p.ratio < 16000 {
-                    s += p.amp * sin(2 * Double.pi * f * p.ratio * t) * exp(-t / (decay * p.fade))
-                }
-                out[(start + n) % frames] += gain * Float(attack * s)
+                add(start + n, min(t / 0.003, 1) * exp(-t / 0.035) * (0.12 * s + 0.5 * hiss), gain)
             }
         }
 
@@ -5403,31 +5463,59 @@ final class ChristmasMusic {
             var phase = 0.0
             for n in 0..<Int(0.18 * rate) {
                 let t = Double(n) / rate
-                let f = 50 + 90 * exp(-t / 0.03)
-                phase += 2 * Double.pi * f / rate
-                out[(start + n) % frames] += gain * Float(sin(phase) * exp(-t / 0.07))
+                phase += 2 * Double.pi * (50 + 90 * exp(-t / 0.03)) / rate
+                add(start + n, sin(phase) * exp(-t / 0.07), gain)
             }
         }
 
-        // Glockenspiel doubling the melody an octave higher
-        b = 0
-        for (m, len) in melody { bell(m + 12, at: b, gain: 0.07, decay: 0.5); b += len }
-
-        // Chime runs fill the bars where the melody holds a long note (bars 4, 8, 12 and 16)
-        for i in [3, 7, 11, 15] {
-            let bar = bars[i]
-            let run = bar.chord.map { $0 + 12 } + bar.chord.map { $0 + 24 }   // up through two octaves
-            for (k, m) in run.enumerated() { bell(m, at: Double(i * 4) + 1 + Double(k) * 0.5, gain: 0.08, decay: 0.4) }
+        // Melody: plucked lead, doubled an octave up by the glockenspiel
+        var b = 0.0
+        for (m, len) in song.melody {
+            if m >= 0 {
+                pluck(m, at: b, gain: song.pluck, decay: min(0.35, len * beat * 0.9), bright: 1)
+                bell(m + 12, at: b, gain: song.glock, decay: 0.5)
+            }
+            b += len
         }
 
-        // A long shake of the sleigh bells to kick off every four-bar phrase
-        for phrase in stride(from: 0, to: bars.count, by: 4) {
-            for k in 0..<8 { bells(at: Double(phrase * 4) + Double(k) / 8, gain: 0.12 - Float(k) * 0.01) }
-            bell(bars[phrase].chord[0] + 24, at: Double(phrase * 4), gain: 0.10, decay: 0.9)   // and a big "ding"
+        // Bass and chords: oom-pah in 4/4, oom-pah-pah in 3/4
+        for (i, bar) in song.bars.enumerated() {
+            let b0 = Double(i * bpb)
+            pluck(i % 2 == 0 || bpb == 4 ? bar.bass : bar.fifth, at: b0, gain: 0.30, decay: 0.22, bright: 0.5)
+            if bpb == 4 { pluck(bar.fifth, at: b0 + 2, gain: 0.26, decay: 0.22, bright: 0.5) }
+            for c in bar.notes {
+                for off in bpb == 4 ? [1.0, 3.0] : [1.0, 2.0] { pluck(c, at: b0 + off, gain: 0.07, decay: 0.12, bright: 0.8) }
+            }
         }
 
-        // Kick on beats 1 and 3 to keep it moving
-        for i in 0..<bars.count { kick(at: Double(i * 4), gain: 0.35); kick(at: Double(i * 4) + 2, gain: 0.28) }
+        // Chime runs where the melody holds a long note
+        for fill in song.fills where fill.bar < song.bars.count {
+            let notes = song.bars[fill.bar].notes
+            let run = notes.map { $0 + 12 } + notes.map { $0 + 24 }
+            let steps = Int((Double(bpb) - fill.beat) * 2)
+            for (k, m) in run.prefix(steps).enumerated() {
+                bell(m, at: Double(fill.bar * bpb) + fill.beat + Double(k) * 0.5, gain: 0.08, decay: 0.4)
+            }
+        }
+
+        // Sleigh bells on every eighth note, louder on the backbeat
+        for e in 0..<Int(totalBeats * 2) {
+            let gain: Float = bpb == 4 ? (e % 4 == 2 ? 0.16 : (e % 2 == 1 ? 0.07 : 0.10))
+                                       : (e % 6 == 0 ? 0.13 : (e % 2 == 1 ? 0.07 : 0.10))
+            bells(at: Double(e) / 2, gain: gain)
+        }
+
+        // A long shake of the sleigh bells and a big "ding" to open every four-bar phrase
+        for phrase in stride(from: 0, to: song.bars.count, by: 4) {
+            for k in 0..<8 { bells(at: Double(phrase * bpb) + Double(k) / 8, gain: 0.12 - Float(k) * 0.01) }
+            bell(song.bars[phrase].notes[0] + 24, at: Double(phrase * bpb), gain: 0.10, decay: 0.9)
+        }
+
+        // Kick on beats 1 and 3 (just 1 in a waltz) to keep it moving
+        for i in 0..<song.bars.count {
+            kick(at: Double(i * bpb), gain: 0.35)
+            if bpb == 4 { kick(at: Double(i * bpb) + 2, gain: 0.28) }
+        }
 
         // Keep the loudest moment comfortably below clipping
         var peak: Float = 0
@@ -5872,7 +5960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🎯  Snowball fights: pick a friend on the same network under ❄︎ → Throw Snowballs At, then fling a snowball (or a whole snowman) hard
         🔫  Artillery: you can build a machine gun and a cannon out of snowballs to power up your snowball fights. How? Figure it out!
         🔨  Hammer: ❄︎ menu → Hammer. Click to smash snowmen, snowballs and snow guns, shatter all the frost at once, or bonk the elf. Turn it off in the menu to use your apps again
-        🎵  Music: an upbeat Jingle Bells with sleigh bells, chimes and a glockenspiel plays while it snows. Mute it under ❄︎ → Christmas Music (or ⌘M while the menu is open)
+        🎵  Music: a medley of upbeat carols (Jingle Bells, Deck the Halls, We Wish You a Merry Christmas) with sleigh bells and chimes plays while it snows. Mute it under ❄︎ → Christmas Music (or ⌘M while the menu is open)
         💼  Work mode: ❄︎ menu → Snow Piles & Snowballs (or ⌘S while the menu is open). Turn it off and the snow just falls, nothing piles up and hovering never makes a snowball
 
         Find everything under the ❄︎ in your menu bar. To get snow on the Dock too, allow this app in System Settings → Privacy & Security → Accessibility.
