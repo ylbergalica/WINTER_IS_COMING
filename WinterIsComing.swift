@@ -8,6 +8,7 @@
 import Cocoa
 import SpriteKit
 import Network
+import AVFoundation
 
 // MARK: - Settings (feel free to tweak)
 
@@ -5247,6 +5248,195 @@ final class OverlayWindow: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+// MARK: - Christmas music
+
+/// An upbeat sleigh-ride "Jingle Bells" (public domain, 1857) that loops in the background.
+/// It's synthesized here at startup, so the app needs no sound files.
+final class ChristmasMusic {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private var buffer: AVAudioPCMBuffer?
+    private(set) var playing = false
+
+    static let tempo = 184.0             // beats per minute: lively, like a sleigh ride
+    static let volume: Float = 0.35      // quiet enough to work to
+
+    init() {
+        engine.attach(player)
+        // The engine stops when the output changes (headphones plugged in, Bluetooth speaker…): start it again
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                               queue: .main) { [weak self] _ in
+            guard let self = self, self.playing else { return }
+            self.playing = false
+            self.play()
+        }
+    }
+
+    func play() {
+        guard !playing else { return }
+        if buffer == nil { buffer = Self.render() }
+        guard let buf = buffer else { return }
+        engine.connect(player, to: engine.mainMixerNode, format: buf.format)
+        player.volume = Self.volume
+        do { try engine.start() } catch { print("❄︎ Music couldn't start: \(error)"); return }
+        player.stop()
+        player.scheduleBuffer(buf, at: nil, options: .loops)
+        player.play()
+        playing = true
+    }
+
+    func stop() {
+        guard playing else { return }
+        player.stop()
+        engine.stop()
+        playing = false
+    }
+
+    // MIDI note numbers and lengths in beats. Melody in C major, an octave up so it sparkles.
+    private static let melody: [(Int, Double)] = {
+        let E = 76, F = 77, G = 79, C = 72, D = 74
+        let jingle: [(Int, Double)] = [(E,1),(E,1),(E,2), (E,1),(E,1),(E,2), (E,1),(G,1),(C,1.5),(D,0.5), (E,4)]
+        let middle: [(Int, Double)] = [(F,1),(F,1),(F,1.5),(F,0.5), (F,1),(E,1),(E,1),(E,0.5),(E,0.5)]
+        return jingle + middle + [(E,1),(D,1),(D,1),(E,1), (D,2),(G,2)]
+             + jingle + middle + [(G,1),(G,1),(F,1),(D,1), (C,4)]
+    }()
+    // The chord of each bar: C C C C | F C G G | C C C C | F C G C
+    private static let bars: [(bass: Int, fifth: Int, chord: [Int])] = {
+        let C = (bass: 48, fifth: 43, chord: [60, 64, 67])
+        let F = (bass: 41, fifth: 48, chord: [60, 65, 69])
+        let G = (bass: 43, fifth: 50, chord: [59, 62, 67])
+        return [C,C,C,C, F,C,G,G, C,C,C,C, F,C,G,C]
+    }()
+
+    /// Plays every part into one looping buffer: bright bell melody, an oom-pah bass and chords
+    /// bouncing on the off-beats, and sleigh bells shaking on every eighth note
+    static func render() -> AVAudioPCMBuffer? {
+        let rate = 44100.0
+        let beat = 60.0 / tempo
+        let totalBeats = Double(bars.count * 4)
+        let frames = Int(totalBeats * beat * rate)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let out = buf.floatChannelData?[0] else { return nil }
+        buf.frameLength = AVAudioFrameCount(frames)
+        for i in 0..<frames { out[i] = 0 }
+
+        /// One plucked note: quick attack, bright overtones that fade faster than the body
+        func note(_ midi: Int, at startBeat: Double, gain: Float, decay: Double, bright: Double) {
+            let f = 440.0 * pow(2.0, Double(midi - 69) / 12.0)
+            let start = Int(startBeat * beat * rate)
+            let length = min(Int(decay * 5 * rate), frames)
+            for n in 0..<length {
+                let t = Double(n) / rate
+                let env = min(t / 0.002, 1) * exp(-t / decay)
+                let w = 2 * Double.pi * f * t
+                let s = sin(w)
+                    + bright * 0.6 * sin(2 * w) * exp(-t / (decay * 0.5))
+                    + bright * 0.35 * sin(3 * w) * exp(-t / (decay * 0.3))
+                    + bright * 0.2 * sin(4.02 * w) * exp(-t / (decay * 0.2))
+                out[(start + n) % frames] += gain * Float(env * s)   // wrap around, so the loop is seamless
+            }
+        }
+
+        /// One shake of sleigh bells: a burst of high, slightly out-of-tune jingles plus a hiss
+        var seed: UInt32 = 12345
+        func noise() -> Double { seed = seed &* 1664525 &+ 1013904223; return Double(seed >> 8) / 8388608.0 - 1 }
+        let jingles = [5200.0, 6350.0, 7480.0, 8900.0, 10300.0]
+        func bells(at startBeat: Double, gain: Float) {
+            let start = Int(startBeat * beat * rate)
+            let length = Int(0.12 * rate)
+            var prev = 0.0
+            for n in 0..<length {
+                let t = Double(n) / rate
+                let env = min(t / 0.003, 1) * exp(-t / 0.035)
+                var s = 0.0
+                for (k, f) in jingles.enumerated() { s += sin(2 * Double.pi * f * t + Double(k)) }
+                let x = noise()
+                let hiss = x - prev                 // crude high-pass: keeps only the bright part of the noise
+                prev = x
+                out[(start + n) % frames] += gain * Float(env * (0.12 * s + 0.5 * hiss))
+            }
+        }
+
+        // Melody
+        var b = 0.0
+        for (m, len) in melody {
+            note(m, at: b, gain: 0.28, decay: min(0.35, len * beat * 0.9), bright: 1)
+            b += len
+        }
+        // Oom-pah: bass on beats 1 and 3, a short chord on 2 and 4
+        for (i, bar) in bars.enumerated() {
+            let b0 = Double(i * 4)
+            note(bar.bass, at: b0, gain: 0.30, decay: 0.22, bright: 0.5)
+            note(bar.fifth, at: b0 + 2, gain: 0.26, decay: 0.22, bright: 0.5)
+            for c in bar.chord {
+                note(c, at: b0 + 1, gain: 0.07, decay: 0.12, bright: 0.8)
+                note(c, at: b0 + 3, gain: 0.07, decay: 0.12, bright: 0.8)
+            }
+        }
+        // Sleigh bells on every eighth note, louder on the off-beats
+        for e in 0..<Int(totalBeats * 2) {
+            let onBackbeat = e % 4 == 2
+            bells(at: Double(e) / 2, gain: onBackbeat ? 0.16 : (e % 2 == 1 ? 0.07 : 0.10))
+        }
+
+        /// A struck metal bell (glockenspiel / chime): partials that aren't whole multiples, which is what makes it ring like a bell
+        func bell(_ midi: Int, at startBeat: Double, gain: Float, decay: Double) {
+            let f = 440.0 * pow(2.0, Double(midi - 69) / 12.0)
+            let start = Int(startBeat * beat * rate)
+            let length = min(Int(decay * 5 * rate), frames)
+            let partials: [(ratio: Double, amp: Double, fade: Double)] = [(1, 1, 1), (2.76, 0.45, 0.45), (5.40, 0.25, 0.25), (8.93, 0.12, 0.15)]
+            for n in 0..<length {
+                let t = Double(n) / rate
+                let attack = min(t / 0.001, 1)
+                var s = 0.0
+                for p in partials where f * p.ratio < 16000 {
+                    s += p.amp * sin(2 * Double.pi * f * p.ratio * t) * exp(-t / (decay * p.fade))
+                }
+                out[(start + n) % frames] += gain * Float(attack * s)
+            }
+        }
+
+        /// A soft kick drum: a quick low thump whose pitch drops
+        func kick(at startBeat: Double, gain: Float) {
+            let start = Int(startBeat * beat * rate)
+            var phase = 0.0
+            for n in 0..<Int(0.18 * rate) {
+                let t = Double(n) / rate
+                let f = 50 + 90 * exp(-t / 0.03)
+                phase += 2 * Double.pi * f / rate
+                out[(start + n) % frames] += gain * Float(sin(phase) * exp(-t / 0.07))
+            }
+        }
+
+        // Glockenspiel doubling the melody an octave higher
+        b = 0
+        for (m, len) in melody { bell(m + 12, at: b, gain: 0.07, decay: 0.5); b += len }
+
+        // Chime runs fill the bars where the melody holds a long note (bars 4, 8, 12 and 16)
+        for i in [3, 7, 11, 15] {
+            let bar = bars[i]
+            let run = bar.chord.map { $0 + 12 } + bar.chord.map { $0 + 24 }   // up through two octaves
+            for (k, m) in run.enumerated() { bell(m, at: Double(i * 4) + 1 + Double(k) * 0.5, gain: 0.08, decay: 0.4) }
+        }
+
+        // A long shake of the sleigh bells to kick off every four-bar phrase
+        for phrase in stride(from: 0, to: bars.count, by: 4) {
+            for k in 0..<8 { bells(at: Double(phrase * 4) + Double(k) / 8, gain: 0.12 - Float(k) * 0.01) }
+            bell(bars[phrase].chord[0] + 24, at: Double(phrase * 4), gain: 0.10, decay: 0.9)   // and a big "ding"
+        }
+
+        // Kick on beats 1 and 3 to keep it moving
+        for i in 0..<bars.count { kick(at: Double(i * 4), gain: 0.35); kick(at: Double(i * 4) + 2, gain: 0.28) }
+
+        // Keep the loudest moment comfortably below clipping
+        var peak: Float = 0
+        for i in 0..<frames { peak = max(peak, abs(out[i])) }
+        if peak > 0.8 { let k = 0.8 / peak; for i in 0..<frames { out[i] *= k } }
+        return buf
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var windows: [OverlayWindow] = []
     var catchers: [OverlayWindow] = []    // click catchers above the menu bar, one per screen
@@ -5256,6 +5446,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var lightsItem: NSMenuItem!
     var elfItem: NSMenuItem!
     var snowPlayItem: NSMenuItem!
+    var musicItem: NSMenuItem!
+    let music = ChristmasMusic()
+    var musicOn: Bool { UserDefaults.standard.bool(forKey: "music") }
     var amountItems: [NSMenuItem] = []
     var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
     var sessionActive = true        // false while the screen is locked or another user is logged in
@@ -5278,10 +5471,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("❄︎ Snowgody started (snowmen speak in their role's voice)")
-        UserDefaults.standard.register(defaults: ["frost": true, "fights": true])
+        UserDefaults.standard.register(defaults: ["frost": true, "fights": true, "music": true])
         buildWindows()
 
         setupMenu()
+        updateMusic()
         net.onReceive = { [weak self] m in self?.caught(m) }
         if fightsOn { net.start(name: myName) }
         // Show the how-to-play tips once, the very first time the app opens
@@ -5391,6 +5585,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func suspendRendering() {
         if awaySince == nil { awaySince = Date() }
         for v in skViews { v.isPaused = true }
+        music.stop()                          // no music to a sleeping screen or the lock screen
+    }
+
+    /// Music plays while it's switched on and the snow is running (not paused, locked or asleep)
+    func updateMusic() {
+        if musicOn && !userPaused && sessionActive && CGDisplayIsAsleep(CGMainDisplayID()) == 0 { music.play() } else { music.stop() }
+    }
+
+    @objc func toggleMusic() {
+        UserDefaults.standard.set(!musicOn, forKey: "music")
+        musicItem.state = musicOn ? .on : .off
+        updateMusic()
     }
 
     // MARK: Frost
@@ -5528,6 +5734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for v in skViews { v.isPaused = false }
         for w in windows + catchers { w.orderFrontRegardless() }
+        updateMusic()
     }
 
     func checkRendering() {
@@ -5565,6 +5772,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snowPlayItem.target = self
         snowPlayItem.state = ((UserDefaults.standard.object(forKey: "snowPlay") as? Bool) ?? true) ? .on : .off
         menu.addItem(snowPlayItem)
+
+        musicItem = NSMenuItem(title: "Christmas Music 🎵", action: #selector(toggleMusic), keyEquivalent: "m")
+        musicItem.target = self
+        musicItem.state = musicOn ? .on : .off
+        menu.addItem(musicItem)
 
         lightsItem = NSMenuItem(title: "Fairy Lights ✨", action: #selector(toggleLights), keyEquivalent: "l")
         lightsItem.target = self
@@ -5628,6 +5840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for v in skViews { v.isPaused = true }
             for w in windows + catchers { w.orderOut(nil) }
             pauseItem.title = "Resume Snow"
+            updateMusic()
         } else {
             pauseItem.title = "Pause Snow"
             resumeRendering()
@@ -5659,6 +5872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🎯  Snowball fights: pick a friend on the same network under ❄︎ → Throw Snowballs At, then fling a snowball (or a whole snowman) hard
         🔫  Artillery: you can build a machine gun and a cannon out of snowballs to power up your snowball fights. How? Figure it out!
         🔨  Hammer: ❄︎ menu → Hammer. Click to smash snowmen, snowballs and snow guns, shatter all the frost at once, or bonk the elf. Turn it off in the menu to use your apps again
+        🎵  Music: an upbeat Jingle Bells with sleigh bells, chimes and a glockenspiel plays while it snows. Mute it under ❄︎ → Christmas Music (or ⌘M while the menu is open)
         💼  Work mode: ❄︎ menu → Snow Piles & Snowballs (or ⌘S while the menu is open). Turn it off and the snow just falls, nothing piles up and hovering never makes a snowball
 
         Find everything under the ❄︎ in your menu bar. To get snow on the Dock too, allow this app in System Settings → Privacy & Security → Accessibility.
