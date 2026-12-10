@@ -2857,12 +2857,23 @@ final class SnowScene: SKScene {
         stepHammer()
         stepMelting(dt)
         stepElf(dt)
+        stepTalk()
         santa.step(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
+        }
+    }
+
+    /// Speech bubbles hang on a snowman's head, whose depth changes as it's picked up and set down:
+    /// keep each bubble at its own fixed depth, so the latest one always stays on top
+    var talkOrder: CGFloat = 0
+    func stepTalk() {
+        for b in balls {
+            guard let talk = b.node.childNode(withName: "talk"), let z = talk.userData?["z"] as? CGFloat else { continue }
+            talk.zPosition = z - b.node.zPosition
         }
     }
 
@@ -3940,7 +3951,10 @@ final class SnowScene: SKScene {
         head.node.childNode(withName: "talk")?.removeFromParent()
         let talk = SKNode()
         talk.name = "talk"
-        talk.zPosition = 3
+        // The newest speech goes in front of every other snowman and bubble (kept there by stepTalk)
+        talkOrder = talkOrder > 9 ? 0 : talkOrder + 0.001
+        talk.userData = ["z": 20 + talkOrder]
+        talk.zPosition = 20 + talkOrder - head.node.zPosition
         head.node.addChild(talk)
         let R = head.r
         var start: TimeInterval = 0.25
