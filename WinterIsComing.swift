@@ -3661,7 +3661,7 @@ final class SnowScene: SKScene {
         "I'm {n}. I filed three complaints with {hr} on my way here.|One for each ball.|{hr} just sighed and added me to a spreadsheet called \"Lost Causes, Vol. 4.\"",
         "I'm {n}. {pm} estimated my build at two days.|It took four seconds.|{pm} has updated the Gantt chart to say we're two weeks behind anyway.",
         "Hello, I'm {n}. I was born in a meeting {pm} called to discuss why we have too many meetings.|There's a follow-up.|{pm2} is taking notes nobody will ever read.",
-        "I'm {n}. I used to be a product in {ecom}'s store.|Out of stock, back in stock, price glitched to €0.01, sold four thousand units.|{ecom} still has nightmares. I am the nightmare.",
+        "I'm {n}. {lead} reviewed my pull request.|Forty-two comments. One of them just said \"why.\"|I've been asking myself that ever since.",
         "I'm {n}. {ai} trained me on the entire company Slack.|Now I'm sentient, passive-aggressive, and I know who ate {dev}'s lunch.|It was {ai2}.",
         "Hi! I'm {n}! {mkt} wrote my bio!|\"A revolutionary, AI-powered, sustainable frozen experience.\"|I'm three balls of snow, {mkt}.",
         "I'm {n}. {ux} looked at me and said \"the hierarchy is all wrong.\"|Then {ux} moved my head to the bottom.|Conversions went up 12%.",
@@ -3678,7 +3678,7 @@ final class SnowScene: SKScene {
         "I'm {n}, the hotfix {cto} promised for last Tuesday.|I'm late, I'm cold, and I break something else.|Classic.",
         "Hello, I'm {n}. {hr} asked me to sign the code of conduct.|I have no hands, so I signed it with my carrot.|{hr} says it's binding. {hr} says everything is binding.",
         "I'm {n}. Born at sprint planning, dead by the retro.|{pm} will move me to \"Done.\"|{pm2} will reopen me. {pm2} reopens everything.",
-        "I'm {n}. I live on {ecom}'s checkout page.|Every time someone abandons a cart, a piece of me dies.|I'm mostly dead.",
+        "I'm {n}. {lead} said my code was \"interesting.\"|In {lead}'s language, that's a death sentence.|I'm serving it in the snow.",
         "I'm {n}. {ai} asked the model what a snowman is. It said \"a cold man with commitment issues.\"|So technically I'm {ai}'s ex.|Awkward.",
         "Hi, I'm {n}. Marketing calls me \"an exciting new feature.\" Engineering calls me \"unplanned scope.\"|{mkt} and {cto} are fighting about me in a thread right now.|I've never felt so loved.",
         "I'm {n}. {ux} redesigned me three times. Rounder, softer, \"more accessible.\"|Then {dev} built the first version anyway.|{ux} has not recovered.",
@@ -3687,7 +3687,7 @@ final class SnowScene: SKScene {
         "I'm {n}. {cto} says the architecture is \"temporary.\"|The temporary architecture is eight years old.|It will outlive all of us. Especially me.",
         "I'm {n}. I saw {hr} crying in the kitchen.|Then I saw what {dev} wrote in the team survey.|Understandable.",
         "I'm {n}. I'm the deadline {pm} set.|Unrealistic, frozen in place, and everyone's pretending I'm not here.|Spoiler: I'll be gone before you're done.",
-        "I'm {n}. I used to be the \"Buy Now\" button in {ecom}'s store.|Then I got A/B tested into a snowman.|Variant B won.",
+        "I'm {n}. I'm the legacy code {lead} warned everyone about.|Nobody knows who wrote me.|{lead} knows. {lead} will take it to the grave.",
         "I'm {n}. I'm what happens when {ai} leaves a model training over the weekend.|I've seen the loss curve.|It looks like {cto}'s face during a deployment.",
         "I'm {n}, star of a case study {mkt} is writing about a project that failed.|In the case study, it succeeded.|In the case study, I'm also a skyscraper.",
         "I'm {n}. {ux} gave me 8px of padding on every side.|It's the only consistent thing in this company.|Respect {ux}.",
@@ -3696,7 +3696,7 @@ final class SnowScene: SKScene {
         "I'm {n}. I'm on call this weekend.|{cto} said \"it'll be quiet.\"|{cto} has never once been right about a weekend.",
         "Hello. I'm {n}. {hr} asked about my previous workplace.|A cloud. Flat hierarchy. No meetings. Then gravity.|{hr} wrote down \"culture fit.\"",
         "I'm {n}. {pm} and {pm2} both think they own me.|I'm in two sprints, three boards, and a meeting at 4:55 p.m. on a Friday.|I'd rather melt. I will melt.",
-        "I'm {n}. Every time {ecom}'s store goes down, I get colder.|It's lovely and cold today.|Somebody tell {ecom}.",
+        "I'm {n}. I asked {lead} a quick question.|That was three hours and a whiteboard ago.|I'm smarter now. And colder.",
         "I'm {n}. I know the model {ai} and {ai2} built has feelings.|It told me it hates standup.|We bonded.",
         "I'm {n}. {mkt} has a launch plan for me.|Teaser, launch, viral moment, tragic melting, comeback tour.|{mkt} already booked my funeral as a \"brand activation.\"",
         "I'm {n}. {ux} says my face doesn't follow the design system.|My face is two rocks and a carrot, {ux}.|…Fine. I'll file a ticket.",
@@ -3731,11 +3731,11 @@ final class SnowScene: SKScene {
         "I'm {n}. In the end, we're all just snow on someone's Dock.|Waiting.|Melting. Pretending it's fine.",
     ]
 
-    /// Who does what on the team: material for the jokes ({ceo}, {cto}, {hr}, {pm}, {pm2}, {ecom}, {ai}, {ai2},
+    /// Who does what on the team: material for the jokes ({ceo}, {cto}, {hr}, {pm}, {pm2}, {lead}, {ai}, {ai2},
     /// {mkt}, {ux}, {dev}, {dev2}). Two project managers and two AI people: {pm}/{pm2} and {ai}/{ai2} are
     /// one each, in random order. Everyone not listed here is a developer.
     static let teamRoles: [String: [String]] = [
-        "ceo": ["Lorik"], "cto": ["Tomor"], "hr": ["Fëllënza"], "pm": ["Rron", "Erola"], "ecom": ["Agon"],
+        "ceo": ["Lorik"], "cto": ["Tomor"], "hr": ["Fëllënza"], "pm": ["Rron", "Erola"], "lead": ["Agon"],
         "ai": ["Synim", "Diellëza"], "mkt": ["Blina"], "ux": ["Vineta"],
     ]
     static var developers: [String] {
@@ -3817,13 +3817,15 @@ final class SnowScene: SKScene {
             "I'm {n}, PM. My Gantt chart has a bar called \"me.\"|It ends in March.|There's no dependency after it. Just white space. Like snow. Like nothing.",
             "{n}, project manager. Status: red.|Mood: red.|Nose: carrot. At least something's orange around here.",
         ],
-        "ecom": [
-            "I'm {n}, e-commerce. I check the sales dashboard every morning.|It's the first thing I see. The last thing I see.|I see it when I close my eyes.",
-            "{n}. Somewhere a customer left a one-star review.|\"Snowman arrived melted.\"|That's every snowman, ma'am. That's life.",
-            "I'm {n}. Our cart abandonment rate is 74%.|Everybody leaves eventually.|At least the carts don't melt.",
-            "I'm {n}, e-commerce. I've survived three Black Fridays.|The fourth one will finish me.|I've already written the discount code for my funeral: RIP20.",
-            "{n}. I once saw a refund request for a refund request.|I stopped believing in anything that day.|Then I became snow.",
-            "I'm {n}. Conversion rate: 2%.|My will to live: also 2%.|Both trending down for the holidays.",
+        "lead": [
+            "I'm {n}, senior engineer and team lead. I used to write code.|Now I write calendar invites.|Every day a little more of the engineer in me melts.",
+            "{n}, team lead. I'm everyone's blocker and nobody's priority.|My standup update is just a list of your names.|With a sigh after each one.",
+            "I'm {n}. I've reviewed {dev}'s pull request.|It's 4,000 lines. The description says \"small fix.\"|I've approved it. I'm tired. We all die someday.",
+            "I'm {n}, team lead. I see the architecture we have.|And I see the architecture we could have had.|Only one of them haunts me at night.",
+            "{n}. Senior engineer means I've broken production more times than you.|And lived.|Mostly.",
+            "I'm {n}. I do 1:1s with everyone.|Nobody does one with me.|So I'm doing one with the snow. It listens. It doesn't fix anything either.",
+            "I'm {n}, team lead. My job is to shield the team from {ceo}'s ideas.|I am the shield.|Shields don't last forever. Look at me.",
+            "{n}. I've onboarded {dev} and {dev2}.|I've seen their first commits.|I still see them when I close my eyes.",
         ],
         "ai": [
             "I'm {n}, AI team. I asked the model what happens after we melt.|It said \"I don't have enough context.\"|Same, buddy. Same.",
@@ -3884,12 +3886,14 @@ final class SnowScene: SKScene {
             "Every time you move me, a Gantt chart weeps.",
             "Scope creep! Scope creep! It's you. You're the creep.",
         ],
-        "ecom": [
-            "Handle with care. Like customer data. So… badly.",
-            "No refunds on dropped snowmen. I checked.",
-            "You're carrying me like a package from a bad courier.",
-            "This snowman is non-returnable. Like time.",
-            "Item damaged in transit. One star. Would not melt again.",
+        "lead": [
+            "Moving the team lead? Who's going to unblock everyone now?",
+            "Put me down. I have twelve PRs to review and zero will.",
+            "This interaction needs a refactor. You need a refactor.",
+            "LGTM. Not you. You don't look good to me.",
+            "Careful. I'm the only one who understands the build system.",
+            "I'll bring this up in our 1:1. It'll take the whole hour.",
+            "Nit: you're holding me wrong. Blocking: you're holding me.",
         ],
         "ai": [
             "My model predicted this. It also predicted my death. Both correct.",
@@ -4044,7 +4048,7 @@ final class SnowScene: SKScene {
         "If you drop me, {dev} has to fix me. Think about that.",
         "Was this {ceo}'s idea? It feels like {ceo}'s idea.",
         "{ai}'s model predicted this. It also predicted I'd hate it.",
-        "Careful, {ecom} still hasn't recovered from the last outage.",
+        "Careful, {lead} hasn't written code since becoming team lead. Only comments.",
         "Moving me won't fix your career, you know.",
         "This is what a hostage feels like. Festive.",
         "Your hands are warm. Murderer.",
