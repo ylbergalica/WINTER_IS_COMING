@@ -26,6 +26,9 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
+# Optional sounds (assets/sounds/hohoho.m4a replaces Santa's made-up laugh with a real recording)
+if [ -d assets/sounds ]; then cp assets/sounds/* "$APP/Contents/Resources/" 2>/dev/null || true; fi
+
 # 3. Info.plist (LSUIElement = no Dock icon, it lives in the menu bar)
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

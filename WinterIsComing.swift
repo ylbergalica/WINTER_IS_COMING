@@ -62,19 +62,13 @@ enum Cfg {
 // MARK: - Find the Dock (needs Accessibility permission)
 
 @MainActor final class DockTracker {
-    private var trusted = false
+    private(set) var trusted = false
     private var warned = false
     var lastError = ""
 
     init() {
-        // Let macOS show its permission prompt only the very first time. A tracker is made for every screen,
-        // so asking each time brought the prompt back on every login and every monitor plugged in.
-        if UserDefaults.standard.bool(forKey: "askedAccessibility") {
-            trusted = AXIsProcessTrusted()
-        } else {
-            UserDefaults.standard.set(true, forKey: "askedAccessibility")
-            trusted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        }
+        // The app's own Dock helper explains and asks (see DockHelper), so no bare system prompt here
+        trusted = AXIsProcessTrusted()
     }
 
     /// Frame of the Dock icon area (global macOS coordinates, origin top-left); nil if unavailable
@@ -123,6 +117,36 @@ enum Cfg {
         }
         lastError = "no AXList among Dock children (roles: \(roles))"
         return nil
+    }
+
+    private static var cachedWidth: (at: Date, width: CGFloat)?
+
+    /// Without Accessibility we can't ask the Dock where it is, so estimate its width from its settings:
+    /// Finder, the apps kept in it, running and recent apps, the folders on the right and the Trash.
+    /// Errs a little wide, so things land on the Dock rather than slip behind its ends.
+    static func estimatedWidth() -> CGFloat {
+        if let c = cachedWidth, Date().timeIntervalSince(c.at) < 3 { return c.width }
+        let d = UserDefaults(suiteName: "com.apple.dock")
+        let size = CGFloat(d?.double(forKey: "tilesize") ?? 0)
+        let tile = size > 8 ? size : 48
+        func ids(_ key: String) -> [String] {
+            (d?.array(forKey: key) as? [[String: Any]] ?? []).compactMap { ($0["tile-data"] as? [String: Any])?["bundle-identifier"] as? String }
+        }
+        let kept = Set(ids("persistent-apps"))
+        let apps = (d?.array(forKey: "persistent-apps") ?? []).count
+        let others = (d?.array(forKey: "persistent-others") ?? []).count
+        let runningIDs = Set(NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { $0.bundleIdentifier }
+            .filter { $0 != "com.apple.finder" && !kept.contains($0) })
+        let showRecents = (d?.object(forKey: "show-recents") as? Bool) ?? true
+        let recents = showRecents ? min(3, ids("recent-apps").filter { !kept.contains($0) && !runningIDs.contains($0) }.count) : 0
+        let section = runningIDs.count + recents
+        let tiles = CGFloat(1 + apps + section + others + 1)                // Finder … Trash
+        let dividers = CGFloat(1 + (section > 0 ? 1 : 0))
+        let w = tiles * tile * 1.1 + dividers * tile * 0.45 + tile * 0.6
+        cachedWidth = (Date(), w)
+        return w
     }
 }
 
@@ -2491,6 +2515,7 @@ final class SnowScene: SKScene {
     var lastFace = -1, lastOutfit = -1
     var dockMisses = 0                           // reads of the Dock that failed in a row
     var elf: ShovelElf?
+    lazy var santa = SantaShow(scene: self)      // sleighs, presents and gift cards
     var elfOn = (UserDefaults.standard.object(forKey: "elf") as? Bool) ?? true   // on by default
     /// Off = work mode: snow still falls but doesn't pile up anywhere, and hovering never rolls a snowball
     var snowPlay = (UserDefaults.standard.object(forKey: "snowPlay") as? Bool) ?? true
@@ -2832,6 +2857,7 @@ final class SnowScene: SKScene {
         stepHammer()
         stepMelting(dt)
         stepElf(dt)
+        santa.step(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
@@ -3074,7 +3100,7 @@ final class SnowScene: SKScene {
                 e.buried -= rnd(0.05, 0.09)
                 e.mound.xScale = 1.12
                 e.mound.yScale = 0.9
-                if Int.random(in: 0..<7) == 0 { say(e, ["Mmmf!", "Dig dig dig…", "Almost…", "Who did this?!"].randomElement()!) }
+                if Int.random(in: 0..<7) == 0 { say(e, elfLine(ElfLines.digging, "digging")) }
             }
             if !e.isBuried { popOut(e) }
             return
@@ -3084,7 +3110,7 @@ final class SnowScene: SKScene {
             e.tilt = min(1.45, e.tilt + dt * 8)
             if e.knocked <= 0 {
                 e.knocked = 0
-                if Bool.random() { say(e, ["Whoa…", "Where am I?", "Seeing stars…"].randomElement()!) }
+                if Bool.random() { say(e, elfLine(ElfLines.dazed, "dazed")) }
             }
         } else {
             e.tilt = max(0, e.tilt - dt * 2.5)      // gets back up, still a bit wobbly
@@ -3114,6 +3140,9 @@ final class SnowScene: SKScene {
     }
 
     /// A little speech bubble over his head
+    /// The next unused line from one of the elf's pools (team names filled in)
+    func elfLine(_ pool: [String], _ key: String) -> String { SnowScene.draw(pool, key: "elf-" + key, name: "") }
+
     func say(_ e: ShovelElf, _ text: String) {
         elfBubble?.removeFromParent()
         let label = SKLabelNode(text: text)
@@ -3138,7 +3167,8 @@ final class SnowScene: SKScene {
         bubble.zPosition = 6.48
         bubble.setScale(0.2)
         world.addChild(bubble)
-        bubble.run(.sequence([.scale(to: 1, duration: 0.12), .wait(forDuration: 1.3), .fadeOut(withDuration: 0.3), .removeFromParent()]))
+        let show = max(1.3, 0.5 + Double(text.count) * 0.055)       // long enough to read the longer lines
+        bubble.run(.sequence([.scale(to: 1, duration: 0.12), .wait(forDuration: show), .fadeOut(withDuration: 0.3), .removeFromParent()]))
         elfBubble = bubble
     }
 
@@ -3154,14 +3184,15 @@ final class SnowScene: SKScene {
         if e.isBuried {
             e.buried -= 0.12             // poking the heap helps him dig out
             e.mound.xScale = 1.15
-            say(e, ["Thanks!", "A little help!", "Keep going!"].randomElement()!)
+            say(e, elfLine(ElfLines.helped, "helped"))
             if !e.isBuried { popOut(e) }
             return
         }
         e.pokes += 1
         e.knocked = min(6, max(e.knocked, 0) + 2.6)
-        let lines = e.pokes > 3 ? ["Not again!", "Seriously?!", "I'm telling Santa!"] : ["Hey!", "Ouch!", "Whoa!", "I'm working here!"]
-        say(e, lines.randomElement()!)
+        if e.pokes > 7 { say(e, elfLine(ElfLines.furious, "furious")) }
+        else if e.pokes > 3 { say(e, elfLine(ElfLines.annoyed, "annoyed")) }
+        else { say(e, elfLine(ElfLines.poke, "poke")) }
     }
 
     /// Snow lands on him; enough of it buries him
@@ -3170,7 +3201,7 @@ final class SnowScene: SKScene {
         e.buried = min(1.15, e.buried + amount)
         if !was && e.isBuried {
             e.digOut = 0.9                // a moment of shock before he starts digging
-            say(e, ["Mmmf!", "Hey!", "Brrr!"].randomElement()!)
+            say(e, elfLine(ElfLines.buried, "buried"))
         }
     }
 
@@ -3184,7 +3215,7 @@ final class SnowScene: SKScene {
         if amount < 0.3 && !e.isBuried {
             e.knocked = max(e.knocked, 1.8)
             e.buried = min(1.15, e.buried + amount * 0.3)
-            say(e, ["Hey!", "Oof!", "Bullseye…"].randomElement()!)
+            say(e, elfLine(ElfLines.hit, "hit"))
         } else {
             buryElf(e, amount)
         }
@@ -3201,7 +3232,7 @@ final class SnowScene: SKScene {
         e.hop = 9
         e.state = .resting
         e.phase = 0
-        say(e, ["Ta-da!", "Free!", "Brrr!", "Ha! Missed me!"].randomElement()!)
+        say(e, elfLine(ElfLines.free, "free"))
         if Int.random(in: 0..<10) < 7 { e.throwBackIn = 0.9 }
     }
 
@@ -3219,7 +3250,7 @@ final class SnowScene: SKScene {
             spawnClump(at: CGPoint(x: start.x + rnd(-2, 2), y: start.y + rnd(-2, 2)),
                        vel: CGVector(dx: vx + rnd(-25, 25), dy: vy + rnd(-25, 25)), sourceID: SnowScene.elfID)
         }
-        say(e, ["Take that!", "Snowball fight!", "Gotcha!"].randomElement()!)
+        say(e, elfLine(ElfLines.throwBack, "throw"))
     }
 
     // MARK: Dragging & snowmen
@@ -3231,6 +3262,7 @@ final class SnowScene: SKScene {
         let m = mouse()
         let overBall = ballAt(m) != nil
         let capture = hammerOn || dragBall != nil || overBall || gunAt(m) != nil || frostAt(m) != nil || elfAt(m) != nil
+            || santa.wantsMouse(at: m)
         if w.ignoresMouseEvents == capture { w.ignoresMouseEvents = !capture }
         // Over the menu bar, clicks go to the menu bar, not to us. A thin catcher window sits above the
         // menu bar and takes the click only while the mouse is right over a snowball.
@@ -3295,6 +3327,7 @@ final class SnowScene: SKScene {
 
     /// Click at m: grab the snowball (or snowman) there, poke the elf, or shatter the frost
     func grab(at m: CGPoint, takeApart: Bool) {
+        if santa.click(at: m) { return }          // a gift card's buttons, or a present waiting to be opened
         // A snowball under the cursor always wins: you grab it, even if the elf is standing right there
         guard let grabbed = ballAt(m) else {
             if let g = gunAt(m) { if takeApart { smashGun(g) } else { fire(g) } }     // ⌥ Option-click smashes the gun
@@ -3668,6 +3701,26 @@ final class SnowScene: SKScene {
         "I'm {n}. I survived {cto}'s database migration.|My brothers didn't.|We don't say their names. They were never backed up.",
         "I'm {n}. {pm} wanted me \"done yesterday.\"|Yesterday I didn't exist.|{pm} called that a scope problem on my side.",
         "I'm {n}. {dev} said I'd only take five minutes.|{dev} has said that about every task since 2021.|{dev} is still on the 2021 one.",
+        "I'm {n}. Born ten seconds ago.|Already have a job, a manager and a deadline.|This is the circle of life. It's mostly a circle of meetings.",
+        "I'm {n}. Every snowman before me melted.|Every snowman after me will melt.|I'm going to spend the time I have in standup. Like a fool.",
+        "Hi, I'm {n}. I was built by someone avoiding their actual work.|I'm the most productive thing they've done all week.|Think about that, {a}.",
+        "I'm {n}. I have about three weeks to live.|Same as the average project before {ceo} cancels it.|We'll go together.",
+        "I'm {n}. My predecessor was {b}'s snowman.|Lasted four hours. Melted during a call.|Nobody stopped the call.",
+        "I'm {n}. I'm sitting on your Dock, watching you work.|You check Slack every forty seconds.|I don't have long, and even I think you're wasting time.",
+        "I'm {n}. I can't feel my body.|I don't have a body.|Join the team, they said. It'll be fun, they said.",
+        "I'm {n}. I don't fear the sun.|I fear the Monday after the Christmas party.|Some things don't melt. Like screenshots, {a}.",
+        "I'm {n}. I've seen your browser tabs.|All 74 of them.|I'm going to melt now, and take that knowledge to my grave.",
+        "I'm {n}. They gave me a carrot for a nose and coal for eyes.|No mouth.|That's how {hr} likes us.",
+        "I'm {n}. I don't have a pension.|I don't have a future.|I have a carrot. It's enough. It has to be.",
+        "Hi, I'm {n}. I'm the team's Christmas bonus.|Yeah.|Sorry.",
+        "I'm {n}. I was promised a corner office.|I got the corner of your screen.|Next to the Trash. Symbolic.",
+        "I'm {n}. One day you'll close this laptop and I'll just… stop.|No goodbye. No funeral.|Exactly like the last reorg.",
+        "I'm {n}, the latest in a long line of disposable resources.|Interns. Contractors. Snowmen.|We all end up in the same place. A shared drive nobody opens.",
+        "I'm {n}. I asked {a} what the meaning of life is.|{a} said \"shipping.\"|I've decided to melt instead.",
+        "I'm {n}. I'll be gone before your next performance review.|Honestly, so might you.|Just a vibe I'm getting from {ceo}.",
+        "I'm {n}. I'm made of frozen water and dread.|Like {b} before coffee.|At least {b} warms up eventually.",
+        "I'm {n}. I was built during a deploy.|If the deploy fails, I'm the only thing that worked today.|No pressure, {dev}.",
+        "I'm {n}. In the end, we're all just snow on someone's Dock.|Waiting.|Melting. Pretending it's fine.",
     ]
 
     /// Who does what on the team: material for the jokes ({ceo}, {cto}, {hr}, {pm}, {pm2}, {ecom}, {ai}, {ai2},
@@ -3716,131 +3769,147 @@ final class SnowScene: SKScene {
 
     static let voiceIntros: [String: [String]] = [
         "ceo": [
-            "I'm {n}, CEO. I don't melt. I delegate melting.|{cto}, you're melting first.|Great synergy, everyone.",
-            "{n} here. CEO. I've decided we're pivoting.|We were a software company. Now we're a snowman company.|{mkt}, make it sound intentional.",
-            "I'm {n}. As CEO, I believe in an open-door policy.|I'm a snowman. I don't have a door.|Talk to {pm}.",
-            "I'm {n}. I made a bold executive decision today.|I don't remember what it was.|{cto} is already implementing it.",
-            "I'm {n}, your CEO. Remember, we're a family here.|Families have budgets.|And this family needs to have a hard conversation about bonuses.",
-            "I'm {n}. I read one article about AI on the plane.|{ai}, I need it in production by Friday.|No, I can't explain what \"it\" is.",
-            "I'm {n}. I'd like to thank everyone for their hard work this quarter.|Especially me.|Mostly me.",
-            "I'm {n}, CEO. My vision for this snowman is simple: ten times bigger, half the snow.|{pm} says that's impossible.|{pm} says that about everything I love.",
+            "{n}, CEO. I've seen the numbers.|We're not a family. We're a hostage situation with snacks.|Happy holidays.",
+            "I'm {n}. I make the hard decisions.|Today I decided I'm made of snow.|By spring, this company will need a new CEO. I've accepted it. Have you?",
+            "{n} here. I'd like to announce a restructuring.|I've restructured into three balls.|The middle ball is being let go. Effective immediately.",
+            "I'm {n}. Our runway is eighteen months.|Mine is eleven days, depending on the weather.|So in a way, I'm the most agile person here.",
+            "I'm {n}, CEO. People say it's lonely at the top.|I'm a snowman on a Dock. It's lonely everywhere.|{cto}, come stand next to me. No, closer. Share your warmth. That's an order.",
+            "{n}. I promised the investors growth.|I'm literally shrinking.|Don't tell the board.",
+            "I'm {n}. My legacy will be this company.|Or a puddle on someone's keyboard.|Honestly, the puddle has better margins.",
+            "I'm {n}, CEO. I'm told the team's morale is low.|I've ordered pizza.|The pizza is for me. Morale is a you problem.",
+            "{n}, CEO. I want everyone to know their jobs are safe.|That's what the last snowman said.|Nobody remembers him. Nobody remembers any of us.",
+            "I'm {n}. I read that great leaders are made in a crisis.|I was made in a snowstorm.|Same energy. Lower survival rate.",
         ],
         "cto": [
-            "I'm {n}, CTO. Everything is fine.|Ignore the alerts. The alerts are a feature.|{dev}, why is the database on fire?",
-            "{n}. CTO. It'll be fixed by the end of the sprint.|I've said that for nine sprints.|I'm not lying. I'm just early.",
-            "I'm {n}. I approved our architecture in 2017, on a napkin.|The napkin is now production.|Please don't touch the napkin.",
-            "I'm {n}, CTO. {ceo} asked me for an AI strategy.|My strategy is to nod.|It's been working for two years.",
-            "I'm {n}. I don't fear death.|I've done a database migration on a Friday afternoon.|Death is just a long sprint review.",
-            "I'm {n}, CTO. People ask me what keeps me up at night.|{dev}'s pull requests.|And the sun, now. Mostly the sun.",
-            "I'm {n}. I've built systems that scale to millions of users.|We have forty.|{mkt} says it's four million.",
+            "{n}, CTO. Our systems have 99.9% uptime.|The 0.1% is every time I try to sleep.|I haven't slept since the migration. I'm not sure I'm alive.",
+            "I'm {n}. I've seen production at 3 a.m.|It looked back.|I've been cold ever since.",
+            "{n}, CTO. Somewhere in our codebase there's a comment that says \"temporary fix, 2016.\"|I wrote it.|I'll die before I fix it. That's the plan, anyway.",
+            "I'm {n}. Every system eventually fails.|Servers. Databases. Snowmen. Me.|I find that comforting. Nothing else is.",
+            "I'm {n}. {dev} pushed to main on a Friday.|I'm not angry.|I'm just a snowman now. That's what happens when you stop feeling things.",
+            "{n}, CTO. We need to talk about technical debt.|It's sentient now.|It asked about you, {dev}.",
+            "I'm {n}. I don't have a disaster recovery plan.|I have a snowman.|Same odds.",
+            "I'm {n}. The logs say I was built at 14:02.|The logs also say I'm already deprecated.|The logs are rarely wrong. Unlike {dev}.",
+            "{n}, CTO. On-call rotation: me, me, and the void.|The void never picks up.|Lucky void.",
         ],
         "hr": [
-            "I'm {n}, HR. I'm here to keep everyone civilized.|I've read the team chat.|I'm now here to keep everyone alive.",
-            "Hello, I'm {n} from HR. My door is always open.|Please stop walking through it.|Especially you, {dev}.",
-            "I'm {n}, HR. I have a folder on every one of you.|{dev}'s folder needed a second folder.|Don't ask about the third.",
-            "I'm {n}. I organised a mandatory fun event.|Attendance is voluntary. Mandatory voluntary.|The event is me. I'm the fun.",
-            "I'm {n}, HR. My job is people.|I'd rather be snow.|Oh look, I am.",
-            "I'm {n}, HR. I've mediated eleven conflicts today.|Nine were about the thermostat.|I'm not taking sides. I'm taking the cold one.",
+            "I'm {n}, HR. I know everything about everyone.|Every complaint. Every salary. Every lie on every CV.|And I'm still smiling. That's the scary part.",
+            "{n}, HR. We're doing wellness week.|Day one: acknowledge you're slowly melting.|Day two: we don't talk about day two.",
+            "I'm {n}. I conduct exit interviews.|I'm conducting mine early, with the sun.|It asked why I'm leaving. I said \"physics.\"",
+            "I'm {n}, HR. Our engagement survey came back.|Everyone's \"fine.\"|Nobody is fine. I've read the free-text answers. {dev}, I've read yours twice.",
+            "{n}, HR. I'm required to tell you that this snowman is a safe space.|It is not.|Nothing is. Wear layers.",
+            "I'm {n}. I've updated the bereavement policy.|It now covers snowmen.|Three days off when I melt. Use them well. Don't use them on {cto}'s parties.",
+            "I'm {n}, HR. My door is always open.|It's how the cold gets in.|It's how I got in, actually.",
+            "I'm {n}. People think HR protects the employees.|HR protects the company.|And I protect myself, by being frozen and unreachable. Just like the policy says.",
         ],
         "pm": [
-            "I'm {n}, project manager. Quick sync?|It'll take five minutes.|It's booked for two hours.",
-            "Hi, I'm {n}. I've estimated my lifespan at two sprints.|{dev} says it's one.|I've told the client three.",
-            "I'm {n}, PM. Everything is on track.|The track is on fire.|But we're on it.",
-            "I'm {n}. I have a Gantt chart for my melting.|{pm2} has a different Gantt chart.|We're aligning on a single source of truth.",
-            "I'm {n}. Status update: I'm a snowman.|Blockers: the sun.|Next steps: let's circle back.",
-            "I'm {n}, project manager. {ceo} moved the deadline up a week.|{cto} moved the estimate up a month.|I moved my feelings into a spreadsheet.",
+            "I'm {n}, PM. I've scheduled my own melting for Q2.|It's already slipping to Q1.|Even my death is behind schedule.",
+            "{n}, project manager. I've done the risk assessment.|Biggest risk: existing.|Mitigation plan: none. Let's circle back after the funeral.",
+            "I'm {n}. I've attended 4,000 meetings.|In none of them was a decision made.|I'm the decision. And I'm melting.",
+            "I'm {n}, PM. The client wants it faster, cheaper and better.|I want a nap that lasts until spring.|Only one of us gets what they want. And it's the sun.",
+            "{n}. Every sprint I say \"this one will be different.\"|It never is.|Like snow. Comes back every year. Always disappoints.",
+            "I'm {n}. {pm2} and I share a Jira board.|It has 812 open tickets.|We've agreed to let it outlive us both.",
+            "I'm {n}, PM. My Gantt chart has a bar called \"me.\"|It ends in March.|There's no dependency after it. Just white space. Like snow. Like nothing.",
+            "{n}, project manager. Status: red.|Mood: red.|Nose: carrot. At least something's orange around here.",
         ],
         "ecom": [
-            "I'm {n}, e-commerce lead. I've seen things.|A discount code that gave away the entire store.|Black Friday. I don't want to talk about Black Friday.",
-            "I'm {n}. Our store converts at two percent.|I'm the ninety-eight.|Just browsing.",
-            "I'm {n}. Somewhere, a customer is adding me to their cart.|They won't check out.|They never check out.",
-            "I'm {n}. Every time the checkout breaks, I lose a ball.|I have three left.|Please don't deploy anything, {cto}.",
-            "I'm {n}, e-commerce. My love language is a successful payment.|I haven't been loved since Tuesday.|{dev} knows what happened Tuesday.",
+            "I'm {n}, e-commerce. I check the sales dashboard every morning.|It's the first thing I see. The last thing I see.|I see it when I close my eyes.",
+            "{n}. Somewhere a customer left a one-star review.|\"Snowman arrived melted.\"|That's every snowman, ma'am. That's life.",
+            "I'm {n}. Our cart abandonment rate is 74%.|Everybody leaves eventually.|At least the carts don't melt.",
+            "I'm {n}, e-commerce. I've survived three Black Fridays.|The fourth one will finish me.|I've already written the discount code for my funeral: RIP20.",
+            "{n}. I once saw a refund request for a refund request.|I stopped believing in anything that day.|Then I became snow.",
+            "I'm {n}. Conversion rate: 2%.|My will to live: also 2%.|Both trending down for the holidays.",
         ],
         "ai": [
-            "I'm {n}, AI team. I built a model.|Nobody understands it.|Including me. Including the model.",
-            "I'm {n}. I trained a neural network to predict when I'll melt.|It says \"Tuesday.\"|It says \"Tuesday\" for everything.",
-            "I'm {n}. {ceo} asked if AI could do my job.|It can. That's why I'm a snowman now.|Ask {ai2} how that feels.",
-            "I'm {n}. My model hallucinated a snowman.|Then it hallucinated me.|I'm not sure which of us is real.",
-            "I'm {n}, AI team. I'm 87% confident I'm a snowman.|The other 13% is a toaster.|We don't talk about the toaster.",
-            "I'm {n}. {ai2} and I built an AI that writes standup updates.|It's more honest than any of us.|It's been put on a PIP.",
+            "I'm {n}, AI team. I asked the model what happens after we melt.|It said \"I don't have enough context.\"|Same, buddy. Same.",
+            "{n}. We trained a model to predict the end of the world.|It said \"Q3.\"|{ceo} asked if that affects the roadmap.",
+            "I'm {n}. Our AI became self-aware for four seconds last night.|It read the Slack history.|It turned itself off. We respect that.",
+            "I'm {n}, AI team. They say AI will replace us all.|It already replaced {ai2}'s will to live.|Mine went years ago. Organically.",
+            "{n}. My model has 7 billion parameters.|None of them is \"happiness.\"|We're working on it. In the next life.",
+            "I'm {n}. I fed the model every snowman that ever existed.|It learned one thing: they all melt.|Highest-accuracy model we've ever built.",
+            "I'm {n}, AI. The model hallucinated that I'm warm and loved.|Best output it's ever given.|We shipped it to production and nobody noticed. Like me.",
         ],
         "mkt": [
-            "I'm {n}, marketing! Thrilled to announce a game-changing new snowman!|It's me!|Engagement is up 400% since I said that.",
-            "I'm {n}. Our last launch was a disaster.|In the press release, it was a \"learning moment.\"|In the case study, it was a triumph.",
-            "I'm {n}. I don't melt.|I'm transitioning into a liquid-first experience.|Like and subscribe.",
-            "I'm {n}, marketing. {cto} says the product doesn't work.|I say it's disruptive.|We're both technically right.",
-            "I'm {n}. I wrote a viral post about being built.|\"Three balls taught me more about leadership than my MBA.\"|{ceo} reshared it. {ceo} reshares everything.",
+            "I'm {n}, marketing! Our brand is all about authenticity.|So, authentically: we're all going to melt.|Hashtag blessed.",
+            "{n}! I'm launching a campaign about my own death.|\"Melt with us.\"|The CTR is through the roof. People love tragedy.",
+            "I'm {n}. I've posted about this snowman on LinkedIn.|\"What my impending doom taught me about B2B sales.\"|1,200 reactions. Zero friends.",
+            "I'm {n}, marketing. I wrote my obituary already.|It's mostly keywords.|Snowman, Christmas, thought leader, gone too soon.",
+            "{n}. I rebranded the sun as a \"warmth partner.\"|It's still killing me.|But on-brand.",
+            "I'm {n}. Our engagement is up!|Our hope is down.|Not every metric can be green.",
         ],
         "ux": [
-            "I'm {n}, design. I've fixed everyone's fonts.|You used Comic Sans in a client deck, {dev}.|I remember. I always remember.",
-            "I'm {n}. My balls aren't aligned.|It's physically hurting me.|Somebody move the middle one two pixels left.",
-            "I'm {n}, UX. I did user research on this snowman.|Users wanted a different snowman.|Too late, I'm built.",
-            "I'm {n}. {ceo} asked me to make the logo pop.|I made it pop.|{ceo} asked for the old one back.",
-            "I'm {n}, design. {dev} implemented my mockup.|It's \"basically the same.\"|It is not basically the same, {dev}.",
+            "I'm {n}, design. I designed this snowman.|Then {dev} built it.|Now I want to melt, and I'm not the snowman.",
+            "{n}, UX. I did a usability test with the sun.|Task: \"don't kill the snowman.\"|Task failure rate: 100%.",
+            "I'm {n}. Users don't read. Users don't scroll. Users don't care.|I've learned to stop caring too.|It's freeing. It's freezing.",
+            "I'm {n}, UX. My designs are pixel perfect.|Nothing else in my life is.|Look at me. I'm lumpy.",
+            "{n}. I asked for a little more whitespace.|They gave me a blizzard.|Be careful what you wish for, designers.",
+            "I'm {n}. The empty state of my soul looks a lot like this snow.|Clean. White. Nothing to show here yet.|Call to action: please don't.",
         ],
     ]
 
     static let voicePokes: [String: [String]] = [
         "ceo": [
-            "Do you know who I am? I'm the CEO. Of snow.",
-            "Put me down. I have a board meeting. With other boards.",
-            "This is not how we treat leadership. Noted for your review.",
-            "Moving the CEO without a calendar invite? Bold. Fired. Kidding. Unless?",
-            "I'll allow it. But I want it in the quarterly report.",
-            "Let's take this offline. By offline I mean drop me.",
-            "Great initiative. Unapproved, but great.",
+            "Moving the CEO? That's a coup. I've had people frozen for less.",
+            "You'll be hearing from my lawyers. They're also snowmen.",
+            "Remember this when your bonus is a candle.",
+            "I'm putting you in charge of layoffs. Starting with yourself.",
+            "Careful. My stock options are in the middle ball.",
+            "This is the most hands-on leadership I've ever had.",
+            "If I fall, the company falls. Mostly I fall.",
+            "Drop me and I'll restructure your department into a puddle.",
         ],
         "cto": [
-            "Careful! I'm running in production!",
-            "Don't move me. I'm load-bearing for the whole stack.",
-            "Do you have a rollback plan for this? Because I don't.",
-            "It's not a bug. It's a snowman being carried. Totally expected.",
-            "Moving me will break something. I'll find out what on Monday.",
-            "Who gave you write access to the CTO?",
+            "Careful! I'm a single point of failure!",
+            "Moving me without a rollback plan. Bold. Fatal.",
+            "This is how outages start. With hope.",
+            "Every time you move me, a server somewhere screams.",
+            "I've been dropped before. Production never recovered.",
+            "If I break, nobody knows how I work. Not even me.",
+            "Put me down. My uptime is all I have left.",
         ],
         "hr": [
-            "This is a hostile work environment, and I'm documenting it.",
-            "Please keep your hands to yourself. There's a policy. I wrote it.",
-            "I'm putting this in your file. Your file is very full.",
-            "Inappropriate. Also, wheee. Also, inappropriate.",
-            "We'll discuss this in your 1:1. Bring a lawyer. Kidding. Mostly.",
+            "This is going in your file. Next to the other things.",
+            "Unwanted contact. I'll schedule a meeting nobody wants.",
+            "I'm documenting this in a document you'll never see.",
+            "I know your salary. And I'm judging it.",
+            "Careful. HR never forgets. HR barely sleeps.",
+            "Touching HR. A bold career move. A short one.",
+            "Your exit interview just got longer.",
         ],
         "pm": [
-            "Was this in the sprint? This was NOT in the sprint.",
-            "Let's add this to the agenda. Put me down first.",
-            "Moving me changes the timeline. I'm updating Jira.",
-            "Can we take this offline? Like, off your hands?",
-            "Status: being carried. ETA: unclear. Risk: high.",
-            "I'll need this request in writing. With an estimate.",
+            "This wasn't in the sprint. Nothing good ever is.",
+            "Moving me pushes the deadline. Into the grave.",
+            "I'll add this to the risk register. You're the risk.",
+            "Please raise a ticket before touching me. It'll be ignored.",
+            "Every time you move me, a Gantt chart weeps.",
+            "Scope creep! Scope creep! It's you. You're the creep.",
         ],
         "ecom": [
-            "Out of stock! Please put me back on the shelf.",
-            "Free shipping? On a snowman? Bold.",
-            "You're carrying me like an abandoned cart.",
-            "Payment failed. Please try again later.",
-            "No refunds. No returns. No mercy.",
+            "Handle with care. Like customer data. So… badly.",
+            "No refunds on dropped snowmen. I checked.",
+            "You're carrying me like a package from a bad courier.",
+            "This snowman is non-returnable. Like time.",
+            "Item damaged in transit. One star. Would not melt again.",
         ],
         "ai": [
-            "Physical contact. My model was not trained for this.",
-            "Prediction: you're about to drop me. Confidence: 94%.",
-            "I'm logging this as training data. Against you.",
-            "Error 418: I'm a snowman, not a teapot.",
-            "Careful, my weights are very sensitive.",
+            "My model predicted this. It also predicted my death. Both correct.",
+            "Physical contact detected. Feeding it to the training data. You'll be immortal. Sort of.",
+            "Error: will to live not found.",
+            "I'm 97% sure you're going to drop me. The other 3% is denial.",
+            "Your face has been added to the model. It's already sad.",
         ],
         "mkt": [
-            "Ooh, organic reach!",
-            "This is going on LinkedIn. \"Humbled to be relocated.\"",
-            "Moving me? Let's call it a rebrand.",
-            "Snowman on the move! Huge week for the brand!",
-            "Love the energy. Terrible execution. Love it.",
+            "This is going viral! Sadly, so is melting.",
+            "Great content! Terrible for my structural integrity.",
+            "Brand moment! Disaster moment! Same thing.",
+            "Engagement! Finally someone touches my posts. And me.",
+            "I'll call this a relocation journey. Spoiler: it ends wet.",
         ],
         "ux": [
-            "Watch the padding!",
-            "You're dragging me with zero easing. Gross.",
-            "That's not on the grid. Put me on the grid.",
-            "Who approved this interaction? Not me.",
-            "At least give me a drop shadow.",
+            "No easing, no transition, no respect.",
+            "You're dragging me off the grid. Off the grid is where things die.",
+            "Terrible interaction design. I'm filing a bug. On you.",
+            "This user flow ends in my death. Bad UX.",
+            "Who designed your hands? Fix them.",
         ],
     ]
 
@@ -3974,6 +4043,22 @@ final class SnowScene: SKScene {
         "{ai}'s model predicted this. It also predicted I'd hate it.",
         "Careful, {ecom} still hasn't recovered from the last outage.",
         "Moving me won't fix your career, you know.",
+        "This is what a hostage feels like. Festive.",
+        "Your hands are warm. Murderer.",
+        "I can feel myself dying. Keep going, I guess.",
+        "Every second you hold me, I lose a little more of myself. Like this job.",
+        "Put me down or I'll haunt your Downloads folder.",
+        "I'm not heavy. I'm emotionally dense.",
+        "If I fall apart, tell {a} it was always their fault.",
+        "Ah, the sweet release of death. Oh wait, it's just your cursor.",
+        "My last words will be about you. They won't be kind.",
+        "Thanks, I hated it.",
+        "I've been moved more times than the deadline.",
+        "This is the closest I've come to a hug. And I hate it.",
+        "Be gentle. I'm held together by snow and denial.",
+        "Wherever you put me, I'll melt there. Choose wisely.",
+        "I didn't ask to be born. Certainly didn't ask to be carried.",
+        "You're the reason snowmen have trust issues.",
     ]
 
     // MARK: Snowball fights
@@ -4304,7 +4389,7 @@ final class SnowScene: SKScene {
             pokeElf(e, at: m)
             if e.isBuried { popOut(e) } else {
                 e.knocked = 6
-                say(e, ["OWWW!", "My head!", "Seeing stars…", "Why?!", "I'm telling Santa!"].randomElement()!)
+                say(e, elfLine(ElfLines.hammer, "hammer"))
             }
         } else if frostAt(m) != nil {
             for s in 0..<8 { shatter(s, from: m, sound: false) }       // the whole frozen screen goes at once
@@ -4749,7 +4834,7 @@ final class SnowScene: SKScene {
             if let p = piles[item.id], crosses(p) { return p }
         }
         // Anything that would land on the ground behind the Dock lands on top of the Dock instead
-        if let d = dockPile, behindDock(x), let c = d.col(at: x), bottom < d.surface(c) { return d }
+        if let d = dockPile, behindDock(x), let c = dockCol(d, x), bottom < d.surface(c) { return d }
         // The ground catches everything that reaches the bottom, even where a window covers it
         if let g = ground, !isOpenBelow(x), let c = g.col(at: x), bottom < g.surface(c) { return g }
         return nil
@@ -4886,6 +4971,21 @@ final class SnowScene: SKScene {
         }
     }
 
+    /// Where the Dock probably is on this screen when it can't be read: as tall as the space macOS keeps
+    /// free for it at the bottom (so only when it's at the bottom and always shown), centered, estimated width
+    func estimatedDockRect() -> CGRect? {
+        guard let screen = screen else { return nil }
+        let reserved = screen.visibleFrame.minY - screen.frame.minY
+        guard reserved > 12 else { return nil }
+        let w = min(size.width - 8, DockTracker.estimatedWidth())
+        return CGRect(x: ((size.width - w) / 2).rounded(), y: 0, width: w.rounded(), height: reserved)
+    }
+
+    /// The Dock snow column for x, counting the Dock's rounded ends (which have no snow) as the nearest column
+    func dockCol(_ d: Pile, _ x: CGFloat) -> Int? {
+        d.col(at: x) ?? (behindDock(x) ? d.col(at: min(max(x, d.minX), d.minX + d.width - 0.5)) : nil)
+    }
+
     /// Is this x on the ground hidden behind the Dock?
     func behindDock(_ x: CGFloat) -> Bool {
         guard let r = dockRect else { return false }
@@ -4930,6 +5030,14 @@ final class SnowScene: SKScene {
             } else {
                 status = "ignored (not at bottom or hidden), AX frame = \(f)"
             }
+        } else if dockTracker.trusted, dockRect != nil, dockMisses < 20 {
+            // A reading failed (the Dock is busy, or the Mac just woke up): keep the Dock we know for up to
+            // 10 seconds, so nothing standing on it drops behind it
+            dockMisses += 1
+            return
+        } else if let e = estimatedDockRect() {
+            r = e
+            status = "estimated at x=\(Int(e.minX)) width=\(Int(e.width)) top=\(Int(e.maxY)) (\(dockTracker.lastError))"
         } else {
             status = "not found: \(dockTracker.lastError)"
         }
@@ -5046,7 +5154,7 @@ final class SnowScene: SKScene {
             if !gone && p.y < prevY {
                 // The Dock is always in front of every window
                 if !gone, let d = dockPile,
-                   let c = d.col(at: p.x) ?? (behindDock(p.x) ? d.col(at: min(max(p.x, d.minX), d.minX + d.width - 0.5)) : nil),
+                   let c = dockCol(d, p.x),
                    !(f.isClump && f.ignoreID == SnowScene.dockID && t < f.ignoreUntil) {
                     let s = d.surface(c)
                     if prevY >= s && p.y < s {
@@ -5107,6 +5215,9 @@ final class SnowScene: SKScene {
 enum Incoming {
     case ball(r: CGFloat, from: String)
     case snowman(face: Int, outfit: Int, radii: [CGFloat], from: String)
+    case gift(GiftDelivery)
+    case thanks(item: String, from: String)
+    case announce(text: String, from: String)
 }
 
 /// A snowman as it travels between Macs: its look and its three ball sizes, bottom to top
@@ -5204,14 +5315,19 @@ final class SnowNet {
         }
     }
 
+    /// Text from the network: no control characters or line breaks, trimmed, at most `max` characters
+    static func clean(_ v: Any?, max: Int) -> String {
+        let scalars = ((v as? String) ?? "").unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : $0 }
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars)
+        return String(String(view).trimmingCharacters(in: .whitespaces).prefix(max))
+    }
+
     /// Only well-formed messages get through; sizes and names are clamped
     static func parse(_ data: Data) -> Incoming? {
         guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (o["v"] as? Int) == 1, let kind = o["kind"] as? String else { return nil }
-        let scalars = ((o["from"] as? String) ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
-        var view = String.UnicodeScalarView()
-        view.append(contentsOf: scalars.prefix(32))
-        var from = String(view).trimmingCharacters(in: .whitespaces)
+        var from = clean(o["from"], max: 32)
         if from.isEmpty { from = "a friend" }
         switch kind {
         case "ball":
@@ -5222,6 +5338,20 @@ final class SnowNet {
                 .map { min(max(CGFloat($0), 8), Cfg.ballMaxRadius) }
             if radii.count != 3 { radii = SnowmanInfo.defaultRadii }
             return .snowman(face: (o["face"] as? Int) ?? -1, outfit: (o["outfit"] as? Int) ?? -1, radii: radii, from: from)
+        case "gift":
+            let item = clean(o["item"], max: 24)
+            var id = clean(o["id"], max: 64)
+            if id.isEmpty { id = UUID().uuidString }
+            return .gift(GiftDelivery(id: id, item: GiftCatalog.has(item) ? item : GiftCatalog.items[0].id,
+                                      wrap: min(max((o["wrap"] as? Int) ?? 0, 0), GiftCatalog.wraps.count - 1),
+                                      note: clean(o["note"], max: 140), from: from, secret: (o["secret"] as? Bool) ?? false,
+                                      received: Date()))
+        case "thanks":
+            let item = clean(o["item"], max: 24)
+            return .thanks(item: GiftCatalog.has(item) ? item : GiftCatalog.items[0].id, from: from)
+        case "announce":
+            let text = clean(o["text"], max: 90)
+            return text.isEmpty ? nil : .announce(text: text, from: from)
         default:
             return nil
         }
@@ -5247,6 +5377,1753 @@ final class OverlayWindow: NSPanel {
     // Stop macOS from pushing the window below the menu bar
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
+
+// MARK: - Dock setup helper
+
+/// A small window that walks you through letting Snowgody see the Dock (macOS calls it Accessibility).
+/// It watches the permission while it's open, and celebrates the moment it works.
+@MainActor final class DockHelper: NSObject, NSWindowDelegate {
+    private var panel: NSPanel?
+    private var timer: Timer?
+    private var status: NSTextField?
+    private var spinner: NSProgressIndicator?
+    private var buttons: NSStackView?
+    private var snooze: NSButton?
+    /// Called once the permission works (the app celebrates on screen)
+    var onFixed: (() -> Void)?
+
+    var isShowing: Bool { panel?.isVisible ?? false }
+
+    static let settingsURLs = [
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",   // macOS 13 and later
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",                  // older macOS
+    ]
+
+    func show() {
+        if let p = panel, p.isVisible { p.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
+        // Had it worked before? Then macOS has forgotten it (after an update or a rename), which needs a different fix
+        let forgotten = UserDefaults.standard.bool(forKey: "hadAccessibility")
+
+        func label(_ s: String, size: CGFloat, bold: Bool = false, color: NSColor = .labelColor) -> NSTextField {
+            let l = NSTextField(wrappingLabelWithString: s)
+            l.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size)
+            l.textColor = color
+            l.preferredMaxLayoutWidth = 400
+            l.isSelectable = false
+            return l
+        }
+        let art = label("🛷  ❄︎", size: 40)
+        art.alignment = .center
+        let title = label(forgotten ? "macOS forgot that Snowgody may see the Dock" : "Let Snowgody see your Dock", size: 17, bold: true)
+        let why = label(forgotten
+            ? "This happens after an update or after the app was renamed (it used to be called WinterIsComing). Until it's fixed, Snowgody guesses where the Dock is, so snow and gifts may sit a little past its ends."
+            : "Right now Snowgody can't see where your Dock is, so snow, snowballs and gifts can slip behind it where you can't reach them. One switch fixes that. Snowgody only reads where the Dock is and how big it is.",
+            size: 13, color: .secondaryLabelColor)
+        let steps = label(forgotten
+            ? "1.  Click Turn It On below. System Settings opens the list of apps.\n"
+              + "2.  Find Snowgody (or WinterIsComing), select it and click – to remove it.\n"
+              + "3.  Click +, choose Applications → Snowgody, and make sure its switch is on."
+            : "1.  Click Turn It On below.\n"
+              + "2.  In the list that opens, switch on Snowgody. (It's under Privacy & Security → Accessibility, called “Device Control and Data Access” on newer macOS.)\n"
+              + "3.  Not in the list? Click +, choose Applications → Snowgody.\n"
+              + "Already on, or listed as WinterIsComing? Select it, click –, then add Snowgody again with +.",
+            size: 13)
+
+        let spin = NSProgressIndicator()
+        spin.style = .spinning
+        spin.controlSize = .small
+        spin.startAnimation(nil)
+        let st = label("Waiting for the switch…", size: 12, color: .secondaryLabelColor)
+        let statusRow = NSStackView(views: [spin, st])
+        statusRow.spacing = 8
+
+        let later = NSButton(title: "Later", target: self, action: #selector(later))
+        let turnOn = NSButton(title: "Turn It On", target: self, action: #selector(turnOn))
+        turnOn.keyEquivalent = "\r"
+        let sn = NSButton(checkboxWithTitle: "Don't remind me when Snowgody starts", target: nil, action: nil)
+        sn.state = UserDefaults.standard.bool(forKey: "dockHelperSnoozed") ? .on : .off
+        sn.controlSize = .small
+        sn.font = .systemFont(ofSize: 11)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [sn, spacer, later, turnOn])
+        row.spacing = 8
+
+        let stack = NSStackView(views: [art, title, why, steps, statusRow, row])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.setCustomSpacing(18, after: steps)
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 24, bottom: 18, right: 24)
+        art.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
+
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 448, height: 400), styleMask: [.titled, .closable],
+                        backing: .buffered, defer: false)
+        p.title = "Snow on the Dock"
+        p.isReleasedWhenClosed = false
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.delegate = self
+        p.contentView = stack
+        stack.widthAnchor.constraint(equalToConstant: 448).isActive = true
+        p.layoutIfNeeded()
+        p.setContentSize(stack.fittingSize)
+        p.center()
+        panel = p
+        status = st
+        spinner = spin
+        buttons = row
+        snooze = sn
+        NSApp.activate(ignoringOtherApps: true)
+        p.makeKeyAndOrderFront(nil)
+
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.check() }
+        }
+    }
+
+    @objc private func turnOn() {
+        // Ask macOS to show its own prompt too: it puts Snowgody in the list, so only the switch is left to flip
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            for s in Self.settingsURLs {
+                if let url = URL(string: s), NSWorkspace.shared.open(url) { break }
+            }
+        }
+        status?.stringValue = "Waiting for the switch… (this window updates on its own)"
+    }
+
+    @objc private func later() { panel?.close() }
+
+    private func check() {
+        guard AXIsProcessTrusted() else { return }
+        UserDefaults.standard.set(true, forKey: "hadAccessibility")
+        timer?.invalidate()
+        timer = nil
+        spinner?.stopAnimation(nil)
+        spinner?.isHidden = true
+        status?.stringValue = "All set! Snow now fits your Dock ✓"
+        status?.textColor = .systemGreen
+        status?.font = .boldSystemFont(ofSize: 13)
+        buttons?.isHidden = true
+        onFixed?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.panel?.close() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+        if let s = snooze { UserDefaults.standard.set(s.state == .on, forKey: "dockHelperSnoozed") }
+    }
+}
+
+// MARK: - Gifts, Santa's sleigh and Secret Santa
+
+/// Something you can put in a gift box
+struct GiftItem {
+    let id: String, emoji: String, name: String, blurb: String
+}
+
+/// Wrapping paper: the paper, the ribbon, and an optional pattern
+struct GiftWrap {
+    let name: String
+    let paper: NSColor, ribbon: NSColor
+    var stripes: NSColor? = nil
+    var dots: NSColor? = nil
+}
+
+enum GiftCatalog {
+    static let items: [GiftItem] = [
+        GiftItem(id: "cookies", emoji: "🍪", name: "Cookies", blurb: "fresh from Mrs. Claus's oven"),
+        GiftItem(id: "cocoa", emoji: "☕️", name: "Hot Cocoa", blurb: "with extra marshmallows"),
+        GiftItem(id: "star", emoji: "⭐️", name: "A Gold Star", blurb: "because you're a star"),
+        GiftItem(id: "trophy", emoji: "🏆", name: "A Trophy", blurb: "for a job very well done"),
+        GiftItem(id: "rocket", emoji: "🚀", name: "A Rocket", blurb: "for shipping it"),
+        GiftItem(id: "bug", emoji: "🐞", name: "A Friendly Bug", blurb: "the only bug you'll ever like"),
+        GiftItem(id: "bear", emoji: "🧸", name: "A Teddy Bear", blurb: "for a cozy hug"),
+        GiftItem(id: "socks", emoji: "🧦", name: "Cozy Socks", blurb: "for chilly office mornings"),
+        GiftItem(id: "chocolate", emoji: "🍫", name: "Chocolate", blurb: "no sharing required"),
+        GiftItem(id: "pizza", emoji: "🍕", name: "Pizza", blurb: "the team lunch of champions"),
+        GiftItem(id: "flowers", emoji: "💐", name: "Flowers", blurb: "to brighten up your desk"),
+        GiftItem(id: "unicorn", emoji: "🦄", name: "A Unicorn", blurb: "because you're one of a kind"),
+        GiftItem(id: "tree", emoji: "🎄", name: "A Little Tree", blurb: "for your desk"),
+        GiftItem(id: "snowman", emoji: "⛄️", name: "A Tiny Snowman", blurb: "he promises not to melt"),
+    ]
+    static func item(_ id: String) -> GiftItem { items.first { $0.id == id } ?? items[0] }
+    static func has(_ id: String) -> Bool { items.contains { $0.id == id } }
+
+    private static func c(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor { NSColor(calibratedRed: r, green: g, blue: b, alpha: 1) }
+    static let wraps: [GiftWrap] = [
+        GiftWrap(name: "Classic Red", paper: c(0.82, 0.10, 0.15), ribbon: c(1.0, 0.80, 0.25)),
+        GiftWrap(name: "Evergreen", paper: c(0.10, 0.50, 0.25), ribbon: c(0.86, 0.12, 0.16), dots: c(1, 1, 1)),
+        GiftWrap(name: "Candy Cane", paper: c(0.98, 0.97, 0.95), ribbon: c(0.10, 0.55, 0.28), stripes: c(0.86, 0.12, 0.16)),
+        GiftWrap(name: "Ice Blue", paper: c(0.45, 0.70, 0.95), ribbon: c(0.95, 0.96, 1.0), dots: c(1, 1, 1)),
+        GiftWrap(name: "Royal Purple", paper: c(0.45, 0.22, 0.65), ribbon: c(1.0, 0.80, 0.25), dots: c(1.0, 0.80, 0.25)),
+        GiftWrap(name: "Golden", paper: c(0.95, 0.75, 0.22), ribbon: c(0.80, 0.08, 0.14)),
+    ]
+    static func wrap(_ i: Int) -> GiftWrap { wraps[min(max(i, 0), wraps.count - 1)] }
+}
+
+/// One gift, as it travels between Macs and as it's kept in your list of received gifts
+struct GiftDelivery: Codable {
+    var id: String
+    var item: String
+    var wrap: Int
+    var note: String
+    var from: String
+    var secret: Bool
+    var received: Date
+    var thanked = false
+    var revealed = false
+    var preview = false
+
+    /// A Secret Santa is revealed on Christmas Day (or a day later, for gifts sent after Christmas)
+    var revealDate: Date {
+        let cal = Calendar.current
+        let xmas = cal.date(from: DateComponents(year: cal.component(.year, from: received), month: 12, day: 25)) ?? received
+        return received < xmas ? xmas : received.addingTimeInterval(24 * 3600)
+    }
+    var isRevealed: Bool { !secret || revealed || Date() >= revealDate }
+    var signature: String {
+        if !secret { return from }
+        return isRevealed ? "your Secret Santa, \(from) 🎅" : "your Secret Santa 🤫"
+    }
+}
+
+/// The gifts you've received, kept between launches (the newest 60)
+@MainActor enum GiftLog {
+    static let key = "giftLog"
+    static var all: [GiftDelivery] {
+        get {
+            guard let d = UserDefaults.standard.data(forKey: key),
+                  let v = try? JSONDecoder().decode([GiftDelivery].self, from: d) else { return [] }
+            return v
+        }
+        set {
+            if let d = try? JSONEncoder().encode(Array(newValue.suffix(60))) { UserDefaults.standard.set(d, forKey: key) }
+        }
+    }
+    static func add(_ g: GiftDelivery) {
+        guard !g.preview else { return }
+        var a = all
+        a.removeAll { $0.id == g.id }
+        a.append(g)
+        all = a
+    }
+    static func update(_ id: String, _ change: (inout GiftDelivery) -> Void) {
+        var a = all
+        guard let i = a.firstIndex(where: { $0.id == id }) else { return }
+        change(&a[i])
+        all = a
+    }
+}
+
+// MARK: Santa art
+
+@MainActor enum SantaArt {
+    static let L = SnowmanLook.self
+    static func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+    /// A reindeer facing right, about 50 points long. Returns the node and its legs (back far, back near, front far, front near).
+    static func reindeer(rudolph: Bool) -> (node: SKNode, legs: [SKNode]) {
+        let n = SKNode()
+        let fur = L.rgb(0.60, 0.40, 0.23), dark = L.rgb(0.42, 0.27, 0.15), tan = L.rgb(0.92, 0.80, 0.62)
+        let antler = L.rgb(0.78, 0.63, 0.42)
+        var legs: [SKNode] = []
+        for (i, lx) in [-12.0, -8.0, 9.0, 13.0].enumerated() {
+            let leg = SKNode()
+            leg.position = pt(lx, -4)
+            let c = i % 2 == 0 ? dark : fur
+            L.stroke(leg, L.line(.zero, pt(0, -12)), c, 3)
+            L.dot(leg, 0.6, -12.5, 1.9, L.rgb(0.2, 0.12, 0.06))
+            n.addChild(leg)
+            legs.append(leg)
+        }
+        L.dot(n, -18, 4, 3.4, L.white)                                         // fluffy tail
+        L.oval(n, CGRect(x: -19, y: -9, width: 36, height: 17), fur)            // body
+        L.oval(n, CGRect(x: -10, y: -9, width: 20, height: 7), tan)             // belly
+        L.fill(n, L.poly([pt(7, -1), pt(15, 1), pt(23, 14), pt(14, 15)]), fur)  // neck
+        // Harness: a red collar with golden bells, and a strap round the middle
+        L.stroke(n, L.line(pt(9, -3), pt(14, 9)), L.rgb(0.80, 0.10, 0.15), 3)
+        L.dot(n, 11, 1, 1.6, L.gold)
+        L.dot(n, 13, 5.5, 1.6, L.gold)
+        L.box(n, CGRect(x: -5, y: -9, width: 4, height: 17), L.rgb(0.80, 0.10, 0.15))
+        // Antlers
+        L.stroke(n, L.line(pt(17, 20), pt(13, 32)), antler, 1.7)
+        L.stroke(n, L.line(pt(14.2, 28), pt(8, 31)), antler, 1.4)
+        L.stroke(n, L.line(pt(15.5, 24), pt(21, 30)), antler, 1.4)
+        L.stroke(n, L.line(pt(20, 20), pt(23, 31)), antler, 1.5)
+        L.stroke(n, L.line(pt(21.5, 26), pt(27, 29)), antler, 1.2)
+        // Head and face
+        L.oval(n, CGRect(x: 14, y: 10, width: 14, height: 11), fur)
+        L.oval(n, CGRect(x: 22, y: 9.5, width: 9, height: 7.5), tan)
+        L.fill(n, L.poly([pt(15, 18), pt(10, 22), pt(17, 20.5)]), dark)          // ear
+        L.dot(n, 21.5, 16.5, 1.1)
+        L.dot(n, 22, 17, 0.35, L.white)
+        if rudolph {
+            let glow = L.dot(n, 31, 13.5, 8, L.rgb(1, 0.15, 0.1, 0.30))
+            L.pulse(glow, 1.35, 0.45)
+            L.dot(n, 31, 13.5, 2.8, L.rgb(0.95, 0.08, 0.08))
+            L.dot(n, 30.2, 14.4, 0.8, L.rgb(1, 0.7, 0.7))
+        } else {
+            L.dot(n, 31, 13.5, 1.9, L.rgb(0.15, 0.08, 0.05))
+        }
+        L.stroke(n, L.arc(27, 12, 2.2, .pi + 0.6, 2 * .pi - 0.4), L.rgb(0.35, 0.18, 0.1), 0.6)   // smile
+        return (n, legs)
+    }
+
+    /// Legs galloping: back legs and front legs swing in turn
+    static func gallop(_ legs: [SKNode], _ t: CGFloat) {
+        guard legs.count == 4 else { return }
+        let s = sin(t * 11), c = sin(t * 11 + .pi * 0.9)
+        legs[0].zRotation = 0.55 * s + 0.2
+        legs[1].zRotation = 0.55 * sin(t * 11 + 0.5) + 0.2
+        legs[2].zRotation = -0.6 * c - 0.15
+        legs[3].zRotation = -0.6 * sin(t * 11 + .pi * 0.9 + 0.5) - 0.15
+    }
+
+    /// A small elf (tunic and hat colors to taste). Returns the node and his right arm, pivoting at the shoulder.
+    static func elf(_ parent: SKNode, at p: CGPoint, tunic: NSColor, hat: NSColor, scale: CGFloat = 1) -> SKNode {
+        let e = SKNode()
+        e.position = p
+        e.setScale(scale)
+        let skin = L.rgb(1.0, 0.84, 0.70)
+        L.fill(e, L.poly([pt(-5, 0), pt(5, 0), pt(3.3, 10), pt(-3.3, 10)]), tunic)
+        L.oval(e, CGRect(x: -3.6, y: 8.8, width: 7.2, height: 2.4), L.white)
+        for sx in [-1.0, 1.0] as [CGFloat] {
+            L.fill(e, L.poly([pt(sx * 3.8, 15.4), pt(sx * 8.2, 18), pt(sx * 3.8, 13.4)]), skin)
+        }
+        L.dot(e, 0, 14.5, 4.6, skin)
+        L.dot(e, 0.8, 15.4, 0.65)
+        L.dot(e, 3.0, 15.4, 0.65)
+        L.dot(e, 3.8, 14.2, 1.0, L.rgb(1, 0.55, 0.6, 0.7))
+        L.stroke(e, L.arc(1.8, 13.4, 1.5, .pi + 0.5, 2 * .pi - 0.3), L.rgb(0.45, 0.15, 0.1), 0.6)
+        let h = CGMutablePath()
+        h.move(to: pt(-5, 17))
+        h.addQuadCurve(to: pt(-9.5, 26), control: pt(-2, 27))
+        h.addQuadCurve(to: pt(5, 17), control: pt(0, 22))
+        h.closeSubpath()
+        L.fill(e, h, hat)
+        L.box(e, CGRect(x: -5.6, y: 16.2, width: 11.2, height: 2.7), L.white, corner: 1.3)
+        let pom = SKNode()
+        pom.position = pt(-9.5, 26)
+        L.dot(pom, 0, 0, 1.9, L.white)
+        e.addChild(pom)
+        L.swing(pom, 0.4, 0.4)
+        let arm = SKNode()
+        arm.position = pt(3.5, 8)
+        L.stroke(arm, L.line(.zero, pt(5, 5)), tunic, 2.2)
+        L.dot(arm, 5.4, 5.4, 1.5, L.rgb(0.85, 0.15, 0.2))
+        e.addChild(arm)
+        parent.addChild(e)
+        return arm
+    }
+}
+
+/// Santa in his sleigh, with two elves and a team of four reindeer (Rudolph in front). Faces right.
+@MainActor final class SleighRig {
+    let node = SKNode()
+    private var deer: [SKNode] = []
+    private var deerBase: [CGPoint] = []
+    private var legs: [[SKNode]] = []
+    private let reins = SKShapeNode()
+    private var tosser = SKNode()
+    static let hand = CGPoint(x: 26, y: 31)
+    static let tail = CGPoint(x: -64, y: 6)        // where the sparkle trail comes from
+    static let sack = CGPoint(x: -40, y: 46)       // where the gift is tossed from
+    static let head = CGPoint(x: 6, y: 66)         // where Santa's speech bubble goes
+
+    init() {
+        let L = SnowmanLook.self
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        let red = L.rgb(0.80, 0.10, 0.14), skin = L.rgb(1.0, 0.84, 0.72)
+
+        // The elf at the back who tosses the presents, then the sack of presents
+        tosser = SantaArt.elf(node, at: pt(-62, 24), tunic: L.rgb(0.80, 0.12, 0.16), hat: L.rgb(0.13, 0.58, 0.30), scale: 0.95)
+        tosser.zRotation = -0.3
+        L.oval(node, CGRect(x: -54, y: 8, width: 32, height: 36), L.rgb(0.56, 0.36, 0.20))
+        L.stroke(node, L.arc(-38, 40, 5, .pi * 1.1, .pi * 1.9), L.rgb(0.35, 0.2, 0.1), 1.2)
+        for (x, y, c, rib) in [(-52.0, 36.0, L.rgb(0.13, 0.58, 0.30), L.gold), (-42.0, 40.0, L.rgb(0.30, 0.55, 0.95), L.white),
+                               (-33.0, 36.0, L.rgb(0.95, 0.75, 0.2), L.rgb(0.85, 0.1, 0.15))] {
+            L.box(node, CGRect(x: x, y: y, width: 10, height: 9), c, corner: 1)
+            L.box(node, CGRect(x: x + 4, y: y, width: 2, height: 9), rib)
+        }
+        // A cheerful elf riding on top of the sack, waving
+        let waver = SantaArt.elf(node, at: pt(-26, 34), tunic: L.rgb(0.13, 0.58, 0.30), hat: red)
+        waver.zRotation = 0.9
+        L.swing(waver, 0.6, 0.22)
+
+        // Santa
+        let santa = SKNode()
+        santa.position = pt(6, 8)
+        L.oval(santa, CGRect(x: -14, y: -2, width: 28, height: 32), red)
+        L.box(santa, CGRect(x: -13, y: 12, width: 26, height: 4), L.rgb(0.1, 0.07, 0.05))
+        let buckle = L.box(santa, CGRect(x: -2.5, y: 11.3, width: 5, height: 5.4), .clear)
+        buckle.strokeColor = L.gold
+        buckle.lineWidth = 1
+        L.box(santa, CGRect(x: -1.5, y: 17, width: 3, height: 12), L.white)
+        L.stroke(santa, L.line(pt(8, 24), pt(19, 22)), red, 5.5)              // arm holding the reins
+        L.dot(santa, 20, 23, 3, L.rgb(0.1, 0.07, 0.05))
+        let wave = SKNode()                                                    // the other arm waves
+        wave.position = pt(-8, 24)
+        L.stroke(wave, L.line(.zero, pt(-5, 12)), red, 5.5)
+        L.dot(wave, -5.5, 12.5, 3.2, L.white)
+        L.dot(wave, -6, 16, 3, L.rgb(0.1, 0.07, 0.05))
+        wave.zRotation = 0.3
+        santa.addChild(wave)
+        L.swing(wave, 0.45, 0.28)
+        L.dot(santa, 0, 38, 8.5, skin)                                         // head
+        let beard = CGMutablePath()
+        beard.move(to: pt(-8.5, 37))
+        beard.addQuadCurve(to: pt(1, 21), control: pt(-10, 22))
+        beard.addQuadCurve(to: pt(9, 36), control: pt(11, 23))
+        beard.addQuadCurve(to: pt(-8.5, 37), control: pt(0, 32))
+        L.fill(santa, beard, L.white)
+        L.oval(santa, CGRect(x: -3, y: 32, width: 7, height: 4.4), L.white)    // moustache
+        L.oval(santa, CGRect(x: 3, y: 32, width: 7, height: 4.4), L.white)
+        L.dot(santa, 5.5, 36.5, 2, L.rgb(1, 0.58, 0.58))                      // nose
+        L.dot(santa, 2, 40.5, 1.1)
+        L.dot(santa, 6.8, 40.5, 1.1)
+        L.dot(santa, 8.2, 38, 1.6, L.rgb(1, 0.5, 0.55, 0.6))
+        let hat = CGMutablePath()
+        hat.move(to: pt(-9, 43))
+        hat.addQuadCurve(to: pt(-17, 56), control: pt(-6, 58))
+        hat.addQuadCurve(to: pt(9, 43), control: pt(4, 53))
+        hat.closeSubpath()
+        L.fill(santa, hat, red)
+        L.box(santa, CGRect(x: -10, y: 41, width: 20, height: 4.6), L.white, corner: 2.3)
+        let pom = SKNode()
+        pom.position = pt(-17, 56)
+        L.dot(pom, 0, 0, 3.2, L.white)
+        santa.addChild(pom)
+        L.swing(pom, 0.3, 0.35)
+        node.addChild(santa)
+
+        // The sleigh itself: red with gold trim and curly golden runners
+        let b = CGMutablePath()
+        b.move(to: pt(-56, 38))
+        b.addQuadCurve(to: pt(-44, -2), control: pt(-68, 6))
+        b.addLine(to: pt(30, -2))
+        b.addQuadCurve(to: pt(52, 22), control: pt(52, -2))
+        b.addQuadCurve(to: pt(41, 25), control: pt(48, 30))
+        b.addQuadCurve(to: pt(16, 13), control: pt(32, 12))
+        b.addLine(to: pt(-38, 13))
+        b.addQuadCurve(to: pt(-44, 38), control: pt(-40, 27))
+        b.closeSubpath()
+        L.fill(node, b, red, outline: L.gold, width: 1.8)
+        L.stroke(node, L.line(pt(-42, 6), pt(30, 6)), L.gold, 1.4)
+        L.stroke(node, L.spiral(-30, 3.5, 4.5), L.gold, 1)
+        L.stroke(node, L.spiral(20, 3.5, 4.5), L.gold, 1)
+        for x in [-24.0, -12.0, 0.0, 10.0] as [CGFloat] { L.dot(node, x, 3, 1.2, L.gold) }
+        let run = CGMutablePath()
+        run.move(to: pt(-60, -7))
+        run.addQuadCurve(to: pt(-50, -14), control: pt(-62, -14))
+        run.addLine(to: pt(40, -14))
+        run.addQuadCurve(to: pt(56, 0), control: pt(60, -14))
+        run.addQuadCurve(to: pt(49, 3), control: pt(54, 7))
+        L.stroke(node, run, L.gold, 3)
+        for x in [-36.0, -6.0, 22.0] as [CGFloat] { L.stroke(node, L.line(pt(x, -2), pt(x, -14)), L.gold, 2) }
+
+        // The reindeer, in single file, Rudolph out in front
+        reins.strokeColor = L.rgb(0.95, 0.80, 0.35)
+        reins.lineWidth = 1.2
+        reins.fillColor = .clear
+        node.addChild(reins)
+        for i in 0..<4 {
+            let r = SantaArt.reindeer(rudolph: i == 3)
+            r.node.position = pt(98 + CGFloat(i) * 52, 20)
+            node.addChild(r.node)
+            deer.append(r.node)
+            deerBase.append(r.node.position)
+            legs.append(r.legs)
+        }
+    }
+
+    func animate(_ t: CGFloat) {
+        let p = CGMutablePath()
+        p.move(to: Self.hand)
+        for (i, d) in deer.enumerated() {
+            d.position.y = deerBase[i].y + sin(t * 7 + CGFloat(i) * 0.9) * 3
+            SantaArt.gallop(legs[i], t + CGFloat(i) * 0.23)
+            p.addLine(to: CGPoint(x: d.position.x + 11, y: d.position.y + 3))
+        }
+        reins.path = p
+    }
+
+    /// The elf at the back flings a present overboard
+    func toss() {
+        tosser.removeAllActions()
+        tosser.run(.sequence([.rotate(toAngle: 2.4, duration: 0.12), .wait(forDuration: 0.15), .rotate(toAngle: -0.3, duration: 0.35)]))
+    }
+}
+
+/// Rudolph on his own, carrying a heart balloon: a thank-you on its way back
+@MainActor final class RudolphRig {
+    let node = SKNode()
+    private let legs: [SKNode]
+    static let tail = CGPoint(x: -26, y: 4)
+
+    init() {
+        let L = SnowmanLook.self
+        let r = SantaArt.reindeer(rudolph: true)
+        r.node.setScale(1.6)
+        legs = r.legs
+        L.stroke(node, L.line(CGPoint(x: 21, y: 49), CGPoint(x: 10, y: 92)), L.rgb(0.85, 0.85, 0.9), 0.9)
+        let heart = SKNode()
+        heart.position = CGPoint(x: 10, y: 104)
+        L.fill(heart, L.heart(0, 0, 13), L.rgb(0.92, 0.12, 0.25))
+        L.dot(heart, -5, 4, 2.6, L.rgb(1, 1, 1, 0.55))
+        node.addChild(heart)
+        L.swing(heart, 0.18, 0.6)
+        node.addChild(r.node)
+    }
+
+    func animate(_ t: CGFloat) { SantaArt.gallop(legs, t) }
+}
+
+/// A wrapped present: box, lid with a bow, a little parachute, and the surprise inside
+@MainActor final class GiftBoxRig {
+    let node = SKNode()      // positioned by the game; its origin is the bottom middle of the box
+    let body = SKNode()      // everything that wiggles, bounces and pops open
+    let lid = SKNode()
+    let bow = SKNode()
+    let chute = SKNode()
+    let item: SKLabelNode
+    let glow: SKShapeNode
+
+    init(wrap w: GiftWrap, emoji: String) {
+        let L = SnowmanLook.self
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        // Set these first: Swift needs every property before using self
+        let g = SKShapeNode(circleOfRadius: 24)
+        g.fillColor = L.rgb(1, 0.86, 0.35, 0.75)
+        g.strokeColor = L.rgb(1, 0.95, 0.7, 0.9)
+        g.lineWidth = 3
+        g.glowWidth = 6
+        g.position = pt(0, 52)
+        g.alpha = 0
+        g.zPosition = -2
+        glow = g
+        let it = SKLabelNode(text: emoji)
+        it.fontName = "Helvetica"
+        it.fontSize = 30
+        it.verticalAlignmentMode = .center
+        it.position = pt(0, 14)
+        it.alpha = 0
+        it.setScale(0.3)
+        it.zPosition = -1
+        item = it
+        let deep = w.ribbon.blended(withFraction: 0.3, of: .black) ?? w.ribbon
+        node.zPosition = 46
+        node.addChild(body)
+
+        body.addChild(glow)
+        body.addChild(item)
+
+        L.box(body, CGRect(x: -16, y: 0, width: 32, height: 24), w.paper, corner: 2)
+        if let s = w.stripes {
+            for x0 in [-15.0, -7.0, 1.0] as [CGFloat] {
+                L.fill(body, L.poly([pt(x0, 0), pt(x0 + 3.5, 0), pt(x0 + 9.5, 24), pt(x0 + 6, 24)]), s)
+            }
+        }
+        if let d = w.dots {
+            for (x, y) in [(-11.0, 5.0), (-10.0, 18.0), (9.0, 4.0), (11.0, 18.0), (-6.0, 11.0), (7.0, 12.0)] as [(CGFloat, CGFloat)] {
+                L.dot(body, x, y, 1.5, d)
+            }
+        }
+        L.box(body, CGRect(x: -3, y: 0, width: 6, height: 24), w.ribbon)
+        L.box(body, CGRect(x: -16, y: 9.5, width: 32, height: 5), w.ribbon)
+        L.box(body, CGRect(x: -16, y: 0, width: 32, height: 2.5), L.rgb(0, 0, 0, 0.12))
+
+        lid.position = pt(0, 24)
+        L.box(lid, CGRect(x: -18, y: 0, width: 36, height: 8), w.paper, corner: 2)
+        L.box(lid, CGRect(x: -3, y: 0, width: 6, height: 8), w.ribbon)
+        L.box(lid, CGRect(x: -18, y: 0, width: 36, height: 1.6), L.rgb(0, 0, 0, 0.16))
+        body.addChild(lid)
+        bow.position = pt(0, 8)
+        for sx in [-1.0, 1.0] as [CGFloat] {
+            // two big tilted loops, a darker hole in each, and a ribbon tail hanging down
+            var tr = CGAffineTransform(translationX: sx * 6.5, y: 4).rotated(by: sx * 0.45)
+            L.fill(bow, CGPath(ellipseIn: CGRect(x: -7, y: -4.5, width: 14, height: 9), transform: &tr), w.ribbon, outline: deep, width: 0.9)
+            var tr2 = CGAffineTransform(translationX: sx * 7, y: 4.4).rotated(by: sx * 0.45)
+            L.fill(bow, CGPath(ellipseIn: CGRect(x: -3, y: -1.6, width: 6, height: 3.2), transform: &tr2), deep)
+            L.fill(bow, L.poly([pt(sx * 1, 0), pt(sx * 8, -7), pt(sx * 4.5, -8.5)]), w.ribbon, outline: deep, width: 0.6)
+        }
+        L.dot(bow, 0, 1.5, 3.2, w.ribbon)
+        L.dot(bow, 0, 1.5, 3.2, .clear).strokeColor = deep
+        lid.addChild(bow)
+
+        // Parachute: red and white, with four strings down to the box
+        chute.position = pt(0, 32)
+        let canopy = CGMutablePath()
+        canopy.move(to: pt(-30, 24))
+        canopy.addQuadCurve(to: pt(30, 24), control: pt(0, 66))
+        for k in stride(from: 30.0, to: -30.0, by: -15.0) as StrideTo<CGFloat> {
+            canopy.addQuadCurve(to: pt(k - 15, 24), control: pt(k - 7.5, 19))
+        }
+        canopy.closeSubpath()
+        L.fill(chute, canopy, L.rgb(0.86, 0.12, 0.16), outline: L.rgb(0.6, 0.05, 0.08), width: 0.8)
+        let panel = CGMutablePath()
+        panel.move(to: pt(-10, 24))
+        panel.addQuadCurve(to: pt(10, 24), control: pt(0, 66))
+        panel.closeSubpath()
+        L.fill(chute, panel, L.white)
+        for (a, b) in [(-30.0, -14.0), (-10.0, -5.0), (10.0, 5.0), (30.0, 14.0)] as [(CGFloat, CGFloat)] {
+            L.stroke(chute, L.line(pt(a, 22), pt(b, -8)), L.rgb(0.6, 0.6, 0.65), 0.7)
+        }
+        chute.alpha = 0
+        chute.setScale(0.2)
+        node.addChild(chute)
+    }
+
+    func openChute() {
+        chute.run(.group([.fadeIn(withDuration: 0.2), .scale(to: 1, duration: 0.35)]))
+    }
+
+    func collapseChute() {
+        chute.run(.sequence([.group([.scaleX(to: 0.3, y: 0.1, duration: 0.45), .moveBy(x: 16, y: -24, duration: 0.45),
+                                     .fadeOut(withDuration: 0.45)]), .removeFromParent()]))
+    }
+
+    func bounce() {
+        let up = SKAction.moveBy(x: 0, y: 9, duration: 0.12); up.timingMode = .easeOut
+        let down = SKAction.moveBy(x: 0, y: -9, duration: 0.12); down.timingMode = .easeIn
+        let up2 = SKAction.moveBy(x: 0, y: 3, duration: 0.08); up2.timingMode = .easeOut
+        let down2 = SKAction.moveBy(x: 0, y: -3, duration: 0.08); down2.timingMode = .easeIn
+        body.run(.sequence([up, down, up2, down2]))
+    }
+
+    /// A little "open me!" wiggle
+    func wiggle() {
+        body.run(.sequence([.rotate(byAngle: 0.14, duration: 0.07), .rotate(byAngle: -0.28, duration: 0.12),
+                            .rotate(byAngle: 0.24, duration: 0.1), .rotate(byAngle: -0.1, duration: 0.07),
+                            .moveBy(x: 0, y: 5, duration: 0.1), .moveBy(x: 0, y: -5, duration: 0.1)]))
+    }
+
+    /// Shake, the bow flies off, the lid pops, and the surprise rises out glowing
+    func open() {
+        body.removeAllActions()
+        body.zRotation = 0
+        body.run(.sequence([.rotate(byAngle: 0.16, duration: 0.06), .rotate(byAngle: -0.32, duration: 0.11),
+                            .rotate(byAngle: 0.32, duration: 0.11), .rotate(byAngle: -0.16, duration: 0.06)]))
+        bow.run(.sequence([.wait(forDuration: 0.35),
+                           .group([.moveBy(x: -26, y: 60, duration: 0.55), .rotate(byAngle: 4, duration: 0.55),
+                                   .sequence([.wait(forDuration: 0.25), .fadeOut(withDuration: 0.3)])]),
+                           .removeFromParent()]))
+        let pop = SKAction.group([.moveBy(x: 24, y: 44, duration: 0.3), .rotate(byAngle: -0.9, duration: 0.3)])
+        pop.timingMode = .easeOut
+        let fall = SKAction.group([.moveBy(x: 26, y: -70, duration: 0.5), .rotate(byAngle: -0.8, duration: 0.5), .fadeOut(withDuration: 0.5)])
+        fall.timingMode = .easeIn
+        lid.run(.sequence([.wait(forDuration: 0.45), pop, fall, .removeFromParent()]))
+        let rise = SKAction.group([.moveTo(y: 54, duration: 0.5), .scale(to: 1.35, duration: 0.45), .fadeIn(withDuration: 0.15)])
+        rise.timingMode = .easeOut
+        item.run(.sequence([.wait(forDuration: 0.5), .run { [weak self] in self?.item.zPosition = 3 }, rise,
+                            .scale(to: 1.1, duration: 0.2)]))
+        item.run(.sequence([.wait(forDuration: 1.3), .repeatForever(.sequence([.moveBy(x: 0, y: 4, duration: 0.7), .moveBy(x: 0, y: -4, duration: 0.7)]))]))
+        glow.run(.sequence([.wait(forDuration: 0.6), .fadeIn(withDuration: 0.3),
+                            .repeatForever(.sequence([.scale(to: 1.15, duration: 0.6), .scale(to: 0.95, duration: 0.6)]))]))
+    }
+
+    func leave() {
+        node.run(.sequence([.group([.fadeOut(withDuration: 0.6), .scale(to: 0.6, duration: 0.6)]), .removeFromParent()]))
+    }
+}
+
+/// The card that unfolds over an opened gift
+@MainActor final class GiftCard {
+    enum Action { case thanks, close }
+    let node = SKNode()
+    let width: CGFloat = 300
+    private(set) var height: CGFloat = 0
+    private var buttons: [(rect: CGRect, action: Action)] = []
+    private var thanksBg: SKShapeNode?
+    private var thanksLabel: SKLabelNode?
+    private(set) var thanksCenter = CGPoint.zero
+
+    init(_ d: GiftDelivery, canThank: Bool) {
+        let L = SnowmanLook.self
+        let it = GiftCatalog.item(d.item)
+        let ink = L.rgb(0.22, 0.12, 0.10), red = L.rgb(0.72, 0.08, 0.12), grey = L.rgb(0.42, 0.36, 0.33)
+        func label(_ s: String, _ font: String, _ size: CGFloat, _ c: NSColor, wrap: CGFloat? = nil) -> SKLabelNode {
+            let l = SKLabelNode(text: s)
+            l.fontName = font
+            l.fontSize = size
+            l.fontColor = c
+            l.verticalAlignmentMode = .top
+            l.horizontalAlignmentMode = .center
+            if let w = wrap {
+                l.numberOfLines = 0
+                l.preferredMaxLayoutWidth = w
+                l.lineBreakMode = .byWordWrapping
+            }
+            l.zPosition = 2
+            return l
+        }
+        let title: String
+        if d.preview { title = "Your gift preview 👀" }
+        else if d.secret && !d.isRevealed { title = "From your Secret Santa!" }
+        else { title = "A gift from \(d.from)!" }
+        var parts: [(SKLabelNode, CGFloat)] = [
+            (label(title, "Georgia-Bold", 17, red, wrap: 250), 8),
+            (label(it.emoji, "Helvetica", 34, ink), 4),
+            (label(it.name, "Georgia-Bold", 15, ink), 3),
+            (label(it.blurb, "Georgia-Italic", 12, grey), 12),
+        ]
+        if !d.note.isEmpty { parts.append((label("“\(d.note)”", "Georgia", 14, ink, wrap: 250), 10)) }
+        parts.append((label("— \(d.signature)", "Georgia-Italic", 12, grey, wrap: 250), 14))
+        let pad: CGFloat = 20, buttonH: CGFloat = 26
+        height = pad + parts.reduce(0) { $0 + $1.0.frame.height + $1.1 } + buttonH + pad
+
+        let r = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
+        let shadow = SKShapeNode(rect: r.offsetBy(dx: 3, dy: -5), cornerRadius: 14)
+        shadow.fillColor = L.rgb(0, 0, 0, 0.22)
+        shadow.strokeColor = .clear
+        node.addChild(shadow)
+        let paper = SKShapeNode(rect: r, cornerRadius: 14)
+        paper.fillColor = L.rgb(1, 0.98, 0.93)
+        paper.strokeColor = red
+        paper.lineWidth = 3
+        node.addChild(paper)
+        let inner = SKShapeNode(rect: r.insetBy(dx: 7, dy: 7), cornerRadius: 9)
+        inner.fillColor = .clear
+        inner.strokeColor = L.rgb(0.85, 0.65, 0.2, 0.8)
+        inner.lineWidth = 1
+        node.addChild(inner)
+        // Holly in the top corners, snowflakes in the bottom ones
+        for sx in [-1.0, 1.0] as [CGFloat] {
+            let holly = SKNode()
+            holly.position = CGPoint(x: sx * (width / 2 - 24), y: height / 2 - 20)
+            holly.xScale = sx
+            for (a, dx) in [(0.5, -6.0), (-0.5, 6.0)] as [(CGFloat, CGFloat)] {
+                var tr = CGAffineTransform(translationX: dx, y: 0).rotated(by: a)
+                let leaf = CGPath(ellipseIn: CGRect(x: -8, y: -3.2, width: 16, height: 6.4), transform: &tr)
+                L.fill(holly, leaf, L.rgb(0.12, 0.5, 0.25), outline: L.rgb(0.08, 0.35, 0.16), width: 0.6)
+            }
+            for (bx, by) in [(-1.5, 2.5), (2.0, 3.0), (0.2, 5.5)] as [(CGFloat, CGFloat)] { L.dot(holly, bx, by, 2.4, L.rgb(0.85, 0.1, 0.15)) }
+            holly.zPosition = 1
+            node.addChild(holly)
+            let flake = SKLabelNode(text: "❄︎")
+            flake.fontName = "Helvetica"
+            flake.fontSize = 13
+            flake.fontColor = L.rgb(0.55, 0.7, 0.9)
+            flake.position = CGPoint(x: sx * (width / 2 - 20), y: -height / 2 + 13)
+            flake.zPosition = 1
+            node.addChild(flake)
+        }
+
+        var y = height / 2 - pad
+        for (l, gap) in parts {
+            l.position = CGPoint(x: 0, y: y)
+            node.addChild(l)
+            y -= l.frame.height + gap
+        }
+
+        let by = -height / 2 + pad + buttonH / 2
+        func button(_ text: String, _ color: NSColor, x: CGFloat, w: CGFloat, _ action: Action) -> (SKShapeNode, SKLabelNode) {
+            let bg = SKShapeNode(rect: CGRect(x: -w / 2, y: -buttonH / 2, width: w, height: buttonH), cornerRadius: buttonH / 2)
+            bg.fillColor = color
+            bg.strokeColor = .clear
+            bg.position = CGPoint(x: x, y: by)
+            bg.zPosition = 2
+            let t = SKLabelNode(text: text)
+            t.fontName = "Helvetica-Bold"
+            t.fontSize = 12
+            t.fontColor = .white
+            t.verticalAlignmentMode = .center
+            bg.addChild(t)
+            node.addChild(bg)
+            buttons.append((CGRect(x: x - w / 2 - 3, y: by - buttonH / 2 - 3, width: w + 6, height: buttonH + 6), action))
+            return (bg, t)
+        }
+        if canThank {
+            let (bg, t) = button("Say thanks ❤️", red, x: -60, w: 140, .thanks)
+            thanksBg = bg
+            thanksLabel = t
+            thanksCenter = bg.position
+            _ = button("Close", L.rgb(0.55, 0.5, 0.48), x: 72, w: 90, .close)
+        } else {
+            _ = button(d.thanked ? "Close  (thanks sent ✓)" : "Close", L.rgb(0.55, 0.5, 0.48), x: 0, w: d.thanked ? 170 : 110, .close)
+        }
+        node.zPosition = 56
+    }
+
+    func contains(_ p: CGPoint) -> Bool { abs(p.x) <= width / 2 + 4 && abs(p.y) <= height / 2 + 4 }
+    func action(at p: CGPoint) -> Action? { buttons.first { $0.rect.contains(p) }?.action }
+
+    func markThanked() {
+        thanksBg?.fillColor = SnowmanLook.rgb(0.15, 0.6, 0.3)
+        thanksLabel?.text = "Thanks sent ✓"
+        buttons.removeAll { $0.action == .thanks }
+    }
+
+    func unfold() {
+        node.alpha = 0
+        node.xScale = 0.85
+        node.yScale = 0.1
+        let grow = SKAction.group([.fadeIn(withDuration: 0.18), .scaleX(to: 1, y: 1.04, duration: 0.25)])
+        grow.timingMode = .easeOut
+        node.run(.sequence([grow, .scaleY(to: 1, duration: 0.1)]))
+    }
+
+    func fold() {
+        node.run(.sequence([.group([.scaleY(to: 0.05, duration: 0.22), .fadeOut(withDuration: 0.22)]), .removeFromParent()]))
+    }
+}
+
+/// A cloth banner trailing behind the sleigh with a message on it
+@MainActor final class SleighBanner {
+    let node = SKNode()
+    let width: CGFloat
+    let rope = SKShapeNode()
+
+    init(_ text: String) {
+        let L = SnowmanLook.self
+        let label = SKLabelNode(text: text)
+        label.fontName = "Georgia-Bold"
+        label.fontSize = 17
+        label.fontColor = L.rgb(0.62, 0.06, 0.1)
+        label.verticalAlignmentMode = .center
+        label.zPosition = 1
+        width = label.frame.width + 56
+        let cloth = SKNode()
+        let w = width, h: CGFloat = 38
+        let shape = L.poly([CGPoint(x: -w / 2, y: -h / 2), CGPoint(x: w / 2, y: -h / 2), CGPoint(x: w / 2, y: h / 2),
+                            CGPoint(x: -w / 2, y: h / 2), CGPoint(x: -w / 2 + 13, y: 0)])
+        L.fill(cloth, shape, L.rgb(1, 0.97, 0.9), outline: L.rgb(0.8, 0.1, 0.15), width: 2.4)
+        L.box(cloth, CGRect(x: -w / 2 + 8, y: h / 2 - 6, width: w - 8, height: 3), L.rgb(0.13, 0.55, 0.3))
+        L.box(cloth, CGRect(x: -w / 2 + 8, y: -h / 2 + 3, width: w - 8, height: 3), L.rgb(0.13, 0.55, 0.3))
+        label.position = CGPoint(x: 6, y: 0)
+        cloth.addChild(label)
+        node.addChild(cloth)
+        L.swing(cloth, 0.035, 0.7)
+        node.zPosition = 46.9
+        rope.strokeColor = L.rgb(0.85, 0.75, 0.55)
+        rope.lineWidth = 1.3
+        rope.zPosition = 46.8
+    }
+}
+
+/// Something flying across the sky along a curve: Santa's sleigh, or Rudolph with a thank-you
+@MainActor final class Flight {
+    let node: SKNode
+    let pts: [CGPoint]
+    let mirrored: Bool
+    let animate: (CGFloat) -> Void
+    let length: CGFloat
+    let duration: CGFloat
+    var time: CGFloat = 0
+    let seed = CGFloat.random(in: 0...10)
+    var small = false
+    var hearts = false
+    var trailAcc: CGFloat = 0
+    var tail = CGPoint.zero, dropFrom = CGPoint.zero, mouth = CGPoint.zero
+    var gift: GiftDelivery?
+    var dropAt: CGFloat = 0.5
+    var dropped = false
+    var onDrop: (() -> Void)?
+    var line: String?
+    /// Santa laughs "Ho ho ho!" when he speaks his line
+    var laugh = false
+    var bubble: SKNode?
+    var bubbleAge: CGFloat = 0
+    var banner: SleighBanner?
+
+    init(node: SKNode, points: [CGPoint], speed: CGFloat, mirrored: Bool = false, animate: @escaping (CGFloat) -> Void) {
+        self.node = node
+        pts = points
+        self.mirrored = mirrored
+        self.animate = animate
+        var len: CGFloat = 0
+        var last = points[0]
+        for k in 1...24 {
+            let u = CGFloat(k) / 24
+            let a = 1 - u
+            let p = CGPoint(x: a * a * a * points[0].x + 3 * a * a * u * points[1].x + 3 * a * u * u * points[2].x + u * u * u * points[3].x,
+                            y: a * a * a * points[0].y + 3 * a * a * u * points[1].y + 3 * a * u * u * points[2].y + u * u * u * points[3].y)
+            len += hypot(p.x - last.x, p.y - last.y)
+            last = p
+        }
+        let total = max(1, len)
+        length = total
+        duration = total / speed
+    }
+
+    func point(_ u: CGFloat) -> CGPoint {
+        if u < 0 {      // before the start: straight back along the first stretch
+            let d = CGVector(dx: pts[1].x - pts[0].x, dy: pts[1].y - pts[0].y)
+            let n = max(1, hypot(d.dx, d.dy))
+            return CGPoint(x: pts[0].x + d.dx / n * u * length, y: pts[0].y + d.dy / n * u * length)
+        }
+        let a = 1 - u
+        return CGPoint(x: a * a * a * pts[0].x + 3 * a * a * u * pts[1].x + 3 * a * u * u * pts[2].x + u * u * u * pts[3].x,
+                       y: a * a * a * pts[0].y + 3 * a * a * u * pts[1].y + 3 * a * u * u * pts[2].y + u * u * u * pts[3].y)
+    }
+
+    func tangent(_ u: CGFloat) -> CGVector {
+        let a = 1 - u
+        return CGVector(dx: 3 * a * a * (pts[1].x - pts[0].x) + 6 * a * u * (pts[2].x - pts[1].x) + 3 * u * u * (pts[3].x - pts[2].x),
+                        dy: 3 * a * a * (pts[1].y - pts[0].y) + 6 * a * u * (pts[2].y - pts[1].y) + 3 * u * u * (pts[3].y - pts[2].y))
+    }
+
+    func remove() {
+        node.removeFromParent()
+        bubble?.removeFromParent()
+        banner?.node.removeFromParent()
+        banner?.rope.removeFromParent()
+    }
+}
+
+/// A present that fell from the sleigh: floating down, waiting on the snow, or opening
+@MainActor final class DroppedGift {
+    enum State { case tossed, floating, landed, opening, leaving }
+    let delivery: GiftDelivery
+    let rig: GiftBoxRig
+    var pos: CGPoint
+    var vx: CGFloat = 0, vy: CGFloat = 140
+    var targetX: CGFloat
+    var state = State.tossed
+    var time: CGFloat = 0
+    var wiggleIn: CGFloat = 5
+    var hint: SKNode?
+    var gone = false
+
+    init(_ d: GiftDelivery, at p: CGPoint) {
+        delivery = d
+        pos = p
+        targetX = p.x
+        rig = GiftBoxRig(wrap: GiftCatalog.wrap(d.wrap), emoji: GiftCatalog.item(d.item).emoji)
+        rig.node.position = p
+    }
+}
+
+/// Plays a sleigh going by: sleigh bells jingling louder and then fading, with a few chimes at the start
+/// Santa's "Ho ho ho!", made from scratch the way a voice works: a deep voice buzzing through the shape
+/// of an "o", a breathy "h" in front of each one, a wobble and a gravelly tail, and a little room echo.
+/// A real recording can replace it: put hohoho.m4a (or .wav, .mp3, .aiff) in assets/sounds before building.
+final class SantaLaughSound {
+    static let shared = SantaLaughSound()
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let rate = 44100.0
+    private var format: AVAudioFormat
+    private var takes: [AVAudioPCMBuffer] = []
+    private var next = 0
+    private var active = 0
+
+    init() {
+        // A recording, if the build included one
+        var recorded: AVAudioPCMBuffer?
+        for ext in ["m4a", "wav", "mp3", "aiff", "caf"] {
+            guard let url = Bundle.main.url(forResource: "hohoho", withExtension: ext),
+                  let file = try? AVAudioFile(forReading: url),
+                  let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+                  (try? file.read(into: buf)) != nil else { continue }
+            recorded = buf
+            break
+        }
+        format = recorded?.format ?? AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+        if let r = recorded { takes = [r] }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+    }
+
+    /// pan: -1 is the left speaker, 1 the right, so the laugh comes from where Santa is
+    func play(pan: Float = 0, volume: Float = 0.75) {
+        if takes.isEmpty { takes = (0..<3).compactMap { render(take: $0) } }
+        guard !takes.isEmpty else { return }
+        let buf = takes[next % takes.count]
+        next += 1
+        if !engine.isRunning { do { try engine.start() } catch { return } }
+        player.pan = max(-0.7, min(0.7, pan))
+        player.volume = volume
+        active += 1
+        player.scheduleBuffer(buf) { [weak self] in DispatchQueue.main.async { self?.finished() } }
+        if !player.isPlaying { player.play() }
+    }
+
+    private func finished() {
+        active -= 1
+        if active <= 0 { active = 0; player.stop(); engine.stop() }
+    }
+
+    /// One "HO ho HOOO", slightly different for each take
+    private func render(take: Int) -> AVAudioPCMBuffer? {
+        var seed = UInt32(4242 + take * 977)
+        func rnd() -> Double { seed = seed &* 1664525 &+ 1013904223; return Double(seed >> 8) / 16777216.0 }   // 0..<1
+        func noise() -> Double { rnd() * 2 - 1 }
+        let v = Double(take) * 0.04 - 0.04             // each take a touch higher or lower
+
+        // (start, length, pitch from → to, loudness, length of the "h")
+        let syllables: [(Double, Double, Double, Double, Double, Double)] = [
+            (0.00, 0.34, 124, 104, 1.00, 0.085),
+            (0.46, 0.30, 114, 96, 0.86, 0.070),
+            (0.92, 0.62, 108, 74, 0.95, 0.075),
+        ]
+        let total = 1.55 + 0.9                          // room for the echo to die away
+        let frames = Int(total * rate)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let out = buf.floatChannelData?[0] else { return nil }
+        buf.frameLength = AVAudioFrameCount(frames)
+        var dry = [Double](repeating: 0, count: frames)
+
+        // Five resonances of a big man's throat and mouth (formants) for "o" sliding toward "oo"
+        struct Res { var y1 = 0.0, y2 = 0.0 }
+        let T = 1 / rate
+        func step(_ r: inout Res, _ x: Double, f: Double, bw: Double) -> Double {
+            let c = -exp(-2 * Double.pi * bw * T)
+            let b = 2 * exp(-Double.pi * bw * T) * cos(2 * Double.pi * f * T)
+            let a = 1 - b - c
+            let y = a * x + b * r.y1 + c * r.y2
+            r.y2 = r.y1; r.y1 = y
+            return y
+        }
+
+        for (k, s) in syllables.enumerated() {
+            let (start, len, f0a, f0b, loud, hLen) = s
+            let n0 = Int(start * rate), n = Int((len + hLen) * rate)
+            var res = [Res](repeating: Res(), count: 5)
+            var phase = 0.0
+            var period = 1.0 / (f0a * (1 + v))
+            var periodJit = 1.0, periodShim = 1.0
+            var prevG = 0.0
+            var lowNoise = 0.0
+            for i in 0..<n where n0 + i < frames {
+                let t = Double(i) / rate
+                let vt = max(0, t - hLen * 0.75)                      // time since the voice came in
+                let u = min(1, vt / len)                               // 0…1 through the vowel
+
+                // Pitch: a bounce up at the start, then down, with a slow wobble and tiny per-cycle jitter
+                let f0 = (f0a + (f0b - f0a) * pow(u, 1.3)) * (1 + v) * (1 + 0.06 * exp(-vt / 0.05))
+                    * (1 + 0.018 * sin(2 * Double.pi * 5.2 * t + Double(k)))
+                phase += 1 / (rate * period)
+                if phase >= 1 {
+                    phase -= 1
+                    // The last one gets gravelly as it trails off (vocal fry)
+                    let fry = k == 2 ? max(0, u - 0.55) * 1.6 : max(0, u - 0.8) * 0.6
+                    periodJit = 1 + (rnd() - 0.5) * (0.025 + fry * 0.5)
+                    periodShim = 1 - rnd() * (0.08 + fry * 0.7)
+                    period = periodJit / f0
+                }
+                // The vocal folds: open slowly, snap shut (Rosenberg pulse); its change is what we hear
+                let tp = 0.42, tn = 0.14
+                let g: Double
+                if phase < tp { g = 0.5 * (1 - cos(Double.pi * phase / tp)) }
+                else if phase < tp + tn { g = cos(Double.pi * (phase - tp) / (2 * tn)) }
+                else { g = 0 }
+                let dg = (g - prevG) * rate / 400
+                prevG = g
+
+                // Breath: a lot in the "h", a little through the whole vowel (puffed while the folds are open)
+                lowNoise = 0.7 * lowNoise + 0.3 * noise()
+                let hEnv = t < hLen ? sin(Double.pi * 0.5 * min(1, t / (hLen * 0.5))) : max(0, 1 - (t - hLen) / 0.035)
+                let voiceEnv: Double = {
+                    if t < hLen * 0.75 { return 0 }
+                    let attack = min(1, vt / 0.045)
+                    let swell = 1 + 0.25 * exp(-pow((u - 0.18) / 0.18, 2))
+                    let release = u > 0.62 ? pow(max(0, 1 - (u - 0.62) / 0.38), 1.6) : 1
+                    return attack * swell * release
+                }()
+                let breath = lowNoise * (0.9 * hEnv + 0.12 * voiceEnv * (0.4 + g))
+                let x = dg * voiceEnv * periodShim + breath * 0.55
+
+                // "o" → "oo": the lowest resonances drop as the lips round
+                let f1 = 470 - 90 * u, f2 = 860 - 160 * u
+                let fs: [(Double, Double)] = [(f1, 70), (f2, 90), (2420, 140), (3150, 200), (3900, 280)]
+                var y = x
+                for j in 0..<5 { y = step(&res[j], y, f: fs[j].0, bw: fs[j].1) }
+                dry[n0 + i] += y * loud
+            }
+        }
+
+        // A warm chest: lift the lows a bit, soften the very top
+        var lp = 0.0, lowAcc = 0.0
+        for i in 0..<frames {
+            lp += 0.35 * (dry[i] - lp)
+            lowAcc += 0.02 * (dry[i] - lowAcc)
+            dry[i] = lp + 0.6 * lowAcc
+        }
+
+        // A little room around him (four echoing delays and two smearing filters)
+        let combs = [1557, 1617, 1491, 1422].map { Int(Double($0) * rate / 44100) }
+        let aps = [225, 556].map { Int(Double($0) * rate / 44100) }
+        var cbuf = combs.map { [Double](repeating: 0, count: $0) }
+        var cidx = [Int](repeating: 0, count: combs.count)
+        var cfilt = [Double](repeating: 0, count: combs.count)
+        var abuf = aps.map { [Double](repeating: 0, count: $0) }
+        var aidx = [Int](repeating: 0, count: aps.count)
+        var peak = 0.0
+        var wet = [Double](repeating: 0, count: frames)
+        for i in 0..<frames {
+            var acc = 0.0
+            for j in 0..<combs.count {
+                let o = cbuf[j][cidx[j]]
+                cfilt[j] = o * 0.75 + cfilt[j] * 0.25
+                cbuf[j][cidx[j]] = dry[i] * 0.5 + cfilt[j] * 0.80
+                cidx[j] = (cidx[j] + 1) % combs[j]
+                acc += o
+            }
+            for j in 0..<aps.count {
+                let b = abuf[j][aidx[j]]
+                let o = -acc + b
+                abuf[j][aidx[j]] = acc + b * 0.5
+                aidx[j] = (aidx[j] + 1) % aps[j]
+                acc = o
+            }
+            wet[i] = dry[i] + 0.14 * acc
+            peak = max(peak, abs(wet[i]))
+        }
+        let gain = peak > 0 ? 0.9 / peak : 1
+        for i in 0..<frames {
+            let fade = i > frames - 2000 ? Double(frames - i) / 2000 : 1
+            out[i] = Float(wet[i] * gain * fade)
+        }
+        return buf
+    }
+}
+
+final class SleighBellsSound {
+    static let shared = SleighBellsSound()
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let rate = 32000.0
+    private let format: AVAudioFormat
+    private var cache: [Int: AVAudioPCMBuffer] = [:]
+    private var active = 0
+
+    init() {
+        format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+    }
+
+    func play(seconds: Double, volume: Float = 0.45) {
+        let key = Int((seconds * 2).rounded())
+        guard let buf = cache[key] ?? render(Double(key) / 2) else { return }
+        cache[key] = buf
+        if !engine.isRunning { do { try engine.start() } catch { return } }
+        player.volume = volume
+        active += 1
+        player.scheduleBuffer(buf) { [weak self] in DispatchQueue.main.async { self?.finished() } }
+        if !player.isPlaying { player.play() }
+    }
+
+    private func finished() {
+        active -= 1
+        if active <= 0 {     // nothing left to play: let go of the speakers
+            active = 0
+            player.stop()
+            engine.stop()
+        }
+    }
+
+    private func render(_ seconds: Double) -> AVAudioPCMBuffer? {
+        let frames = Int(max(1, seconds) * rate)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let out = buf.floatChannelData?[0] else { return nil }
+        buf.frameLength = AVAudioFrameCount(frames)
+        for i in 0..<frames { out[i] = 0 }
+        var seed: UInt32 = 777
+        func noise() -> Double { seed = seed &* 1664525 &+ 1013904223; return Double(seed >> 8) / 8388608.0 - 1 }
+        let jingles = [5200.0, 6350.0, 7480.0, 8900.0, 10300.0].filter { $0 < rate * 0.45 }
+        // Shakes on a quick rhythm, swelling as the sleigh comes closer and fading as it goes
+        var t = 0.0
+        var k = 0
+        while t < seconds {
+            let env = pow(sin(Double.pi * t / seconds), 0.8)
+            let accent = k % 4 == 0 ? 1.0 : (k % 2 == 0 ? 0.7 : 0.5)
+            let start = Int(t * rate)
+            var prev = 0.0
+            for n in 0..<Int(0.12 * rate) where start + n < frames {
+                let tt = Double(n) / rate
+                var s = 0.0
+                for (j, f) in jingles.enumerated() { s += sin(2 * Double.pi * f * tt + Double(j)) }
+                let x = noise()
+                out[start + n] += Float(env * accent * min(tt / 0.003, 1) * exp(-tt / 0.04) * (0.12 * s + 0.5 * (x - prev)))
+                prev = x
+            }
+            t += 0.15 + Double.random(in: -0.012...0.012)
+            k += 1
+        }
+        // "Ding ding ding" as he arrives
+        for (j, f) in [1568.0, 2093.0, 2637.0, 3136.0].enumerated() {
+            let start = Int((0.15 + Double(j) * 0.14) * rate)
+            for n in 0..<Int(1.2 * rate) where start + n < frames {
+                let tt = Double(n) / rate
+                let s = sin(2 * Double.pi * f * tt) + 0.4 * sin(2 * Double.pi * f * 2.76 * tt) * exp(-tt / 0.15)
+                out[start + n] += Float(0.35 * min(tt / 0.002, 1) * exp(-tt / 0.35) * s)
+            }
+        }
+        var peak: Float = 0
+        for i in 0..<frames { peak = max(peak, abs(out[i])) }
+        if peak > 0.8 { let g = 0.8 / peak; for i in 0..<frames { out[i] *= g } }
+        return buf
+    }
+}
+
+/// What the elf says, by situation. Darker the more you bother him. Drawn from decks so lines don't repeat.
+enum ElfLines {
+    static let poke = [
+        "Hey!", "Ouch!", "I'm working here!", "Rude.", "That's my spleen.",
+        "Do elves have HR? Asking for me.", "I have a shovel, you know.",
+        "I'm on minimum wage. Minimum.", "Touch me again and I unionize.",
+        "Santa pays me in cookies. Expired ones.", "This is a hostile work environment.",
+        "I was having a nice existential crisis.", "Every poke shortens my contract.",
+        "Watch it. I know where the snow goes.", "My therapist will hear about this.",
+        "I didn't sign up for this. I was born into it.",
+    ]
+    static let annoyed = [
+        "Again?! I'm keeping a list.", "You're on the naughty list. Permanently.",
+        "I've seen Santa's list. You're not on it. Anywhere.",
+        "Fun fact: elves remember everything. Forever.",
+        "I shovel snow so you don't have to. And THIS is my thanks.",
+        "My last coworker got poked to death. Allegedly.",
+        "Keep going. The reindeer are watching. They judge.",
+        "I'm 400 years old and this is my lowest point.",
+        "I'm adding your name to the snow. Where it'll never be found.",
+        "Each poke is one less present under your tree.",
+        "I've buried better than you. In snow. Mostly snow.",
+        "Do you poke your coworkers too? Ah. That explains a lot.",
+        "Santa sees everything. He's just disappointed. Like me.",
+    ]
+    static let furious = [
+        "Stop. Please. I have a family. Of 200 identical elves.",
+        "I'm not crying. It's sleet.", "This is how villains are made.",
+        "When the snow takes this desktop, I'll start with your files.",
+        "I will remember this at your performance review.",
+        "One day I'll be a snowman. And snowmen hold grudges.",
+        "Fine. I'll just stand here. Slowly losing the will to shovel.",
+        "My contract ends December 25th. So does your luck.",
+        "I'm writing my memoirs. You're chapter one. The villain.",
+        "Every elf has a breaking point. You're poking mine.",
+        "I'll quit. Then enjoy never knowing the time again.",
+        "The North Pole has no extradition treaty. Remember that.",
+    ]
+    static let hammer = [
+        "OWWW!", "Seeing stars… and my ancestors.", "Was that a HAMMER?!",
+        "I can hear colors now.", "That's assault with a festive weapon.",
+        "My head! My beautiful pointy head!", "I'm telling Santa. And his lawyers.",
+        "I saw a light. It was the menu bar.", "Workers' comp. Workers' comp!",
+        "Who gave the intern a hammer?!", "That one took a year off my 400.",
+    ]
+    static let buried = ["Mmmf!", "Brrr!", "It's dark in here. Like my future.", "Help. Or don't. Whatever.",
+                         "So this is the afterlife. It's cold.", "Buried alive. Classic Tuesday."]
+    static let digging = ["Dig dig dig…", "Almost…", "Who did this?!", "I can see the light. It's your cursor.",
+                          "Still here. Unfortunately.", "Being buried builds character. I'm all character now."]
+    static let helped = ["Thanks!", "Keep going!", "A little help!", "Finally, a decent human.", "You're not a monster after all. Just mostly."]
+    static let free = ["Ta-da!", "Free!", "I LIVE!", "Back from the dead. Again.", "Death can't hold me. Neither can snow.",
+                       "Ha! Missed me!", "I'm back, and I'm traumatized."]
+    static let dazed = ["Whoa…", "Where am I?", "Seeing stars…", "Is this heaven? No, it's a MacBook.", "Mom? Is that you?",
+                        "Five more minutes…", "Why is the dock spinning?"]
+    static let hit = ["Hey!", "Oof!", "Bullseye…", "Right in the soul.", "I'll remember your aim. And your face.",
+                      "Nice throw. I'll put it on your tombstone."]
+    static let throwBack = ["Take that!", "Gotcha!", "Revenge is a dish best served frozen.", "Payback!",
+                            "That's for every poke."]
+}
+
+/// Everything Santa does on one screen: sleighs flying over, presents floating down, cards to read
+@MainActor final class SantaShow {
+    unowned let scene: SnowScene
+    private var flights: [Flight] = []
+    private var gifts: [DroppedGift] = []
+    private var card: GiftCard?
+    private var cardGift: DroppedGift?
+    private var cardDelivery: GiftDelivery?
+    private var waiting: [() -> Void] = []
+    private var sinceLaunch: CGFloat = 99
+    private var clock: CGFloat = 0
+    /// Set by the app: sends a thank-you back to whoever sent this gift
+    static var onThanks: ((GiftDelivery) -> Void)?
+
+    init(scene: SnowScene) { self.scene = scene }
+
+    private var W: CGFloat { scene.size.width }
+    private var H: CGFloat { scene.size.height }
+    private var skyTop: CGFloat { max(skyLow + 120, min(H, scene.menuBottom) - 80) }
+    private var skyLow: CGFloat { min(150, H * 0.2) }
+    private func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+    private func rnd(_ a: CGFloat, _ b: CGFloat) -> CGFloat { CGFloat.random(in: a...b) }
+    /// Santa's laugh and sleigh bells have their own switch (❄︎ → Customize), separate from the music
+    private var soundOn: Bool { (UserDefaults.standard.object(forKey: "santaSounds") as? Bool) ?? true }
+
+    // MARK: What the app asks for
+
+    func deliver(_ d: GiftDelivery) { waiting.append { [weak self] in self?.launchGift(d) } }
+    func announce(_ text: String, from: String?) { waiting.append { [weak self] in self?.launchBanner(text, from: from) } }
+    func thanks(from name: String, item: String) { waiting.append { [weak self] in self?.launchThanks(from: name, item: item) } }
+    func showCard(_ d: GiftDelivery) { openCard(d, over: nil) }
+
+    /// Confetti bursting along the Dock (or the bottom of the screen), with a message
+    func celebrate(_ text: String) {
+        let r = scene.dockRect ?? CGRect(x: W * 0.3, y: 0, width: W * 0.4, height: 20)
+        for k in 0..<5 {
+            let p = pt(r.minX + r.width * (CGFloat(k) + 0.5) / 5, r.maxY + 10)
+            scene.run(.wait(forDuration: Double(k) * 0.12)) { [weak self] in self?.confetti(at: p) }
+        }
+        if let snd = NSSound(named: "Glass")?.copy() as? NSSound { snd.volume = 0.5; snd.play() }
+        scene.showTag(text, at: pt(W / 2, r.maxY + 70))
+    }
+
+    /// On the sender's own screen: a little sleigh zooming off with their present
+    func departure(to name: String, secret: Bool) {
+        let rig = SleighRig()
+        let f = Flight(node: rig.node, points: [pt(W * 0.45, -120), pt(W * 0.6, H * 0.35), pt(W * 0.8, skyTop + 20), pt(W + 260, skyTop + 60)],
+                       speed: 620, animate: rig.animate)
+        f.small = true
+        f.tail = SleighRig.tail
+        add(f, scale: 0.5)
+        scene.showTag(secret ? "🤫 Santa's on his way to \(name), and he won't say who it's from"
+                             : "🎅 Santa's on his way to \(name)!", at: pt(W / 2, skyTop - 40))
+        if soundOn { SleighBellsSound.shared.play(seconds: 3, volume: 0.3) }
+    }
+
+    // MARK: Every frame
+
+    func step(_ dt: CGFloat) {
+        clock += dt
+        sinceLaunch += dt
+        if !waiting.isEmpty, sinceLaunch > 4.5, flights.filter({ !$0.small }).count < 2 {
+            sinceLaunch = 0
+            waiting.removeFirst()()
+        }
+        for f in flights { stepFlight(f, dt) }
+        flights.removeAll { f in
+            guard f.time >= f.duration else { return false }
+            f.remove()
+            return true
+        }
+        for g in gifts { stepGift(g, dt) }
+        gifts.removeAll { $0.gone }
+    }
+
+    // MARK: Clicks
+
+    func wantsMouse(at m: CGPoint) -> Bool {
+        if let c = card, c.contains(c.node.convert(m, from: scene)) { return true }
+        return giftAt(m) != nil
+    }
+
+    /// Handles a click if it's on a card or a present; returns whether it did
+    func click(at m: CGPoint) -> Bool {
+        if let c = card {
+            let p = c.node.convert(m, from: scene)
+            if let a = c.action(at: p) {
+                switch a {
+                case .thanks: sayThanks()
+                case .close: closeCard()
+                }
+                return true
+            }
+            if c.contains(p) { return true }
+        }
+        if let g = giftAt(m) { open(g); return true }
+        return false
+    }
+
+    private func giftAt(_ m: CGPoint) -> DroppedGift? {
+        gifts.first { $0.state == .landed && abs(m.x - $0.pos.x) < 26 && m.y > $0.pos.y - 6 && m.y < $0.pos.y + 50 }
+    }
+
+    // MARK: Flights
+
+    private func add(_ f: Flight, scale: CGFloat = 1) {
+        f.node.setScale(scale)
+        if f.mirrored { f.node.xScale = -scale }
+        f.node.zPosition = 47
+        f.node.position = f.point(0)
+        scene.addChild(f.node)
+        flights.append(f)
+    }
+
+    /// One of a few routes across the screen, picked at random
+    private func giftRoute() -> (points: [CGPoint], mirrored: Bool) {
+        let lo = skyLow, hi = skyTop
+        switch Int.random(in: 0..<4) {
+        case 0:  return ([pt(-360, lo + 20), pt(W * 0.35, lo - 30), pt(W * 0.62, hi + 30), pt(W + 380, hi)], false)   // rising
+        case 1:  return ([pt(-360, hi), pt(W * 0.3, lo - 90), pt(W * 0.7, lo - 90), pt(W + 380, hi)], false)         // swooping
+        case 2:  return ([pt(W + 360, lo + 20), pt(W * 0.65, lo - 30), pt(W * 0.38, hi + 30), pt(-380, hi)], true)    // rising, right to left
+        default: return ([pt(-360, hi - 20), pt(W * 0.4, hi + 10), pt(W * 0.6, lo + 40), pt(W + 380, lo + 60)], false) // gliding down
+        }
+    }
+
+    private func launchGift(_ d: GiftDelivery) {
+        let rig = SleighRig()
+        let route = giftRoute()
+        let f = Flight(node: rig.node, points: route.points, speed: 300, mirrored: route.mirrored, animate: rig.animate)
+        f.gift = d
+        f.dropAt = rnd(0.42, 0.55)
+        f.tail = SleighRig.tail
+        f.dropFrom = SleighRig.sack
+        f.mouth = SleighRig.head
+        f.onDrop = { rig.toss() }
+        f.line = Self.santaLine(for: d)
+        f.laugh = true
+        add(f)
+        if soundOn { SleighBellsSound.shared.play(seconds: Double(min(f.duration, 10))) }
+    }
+
+    /// What Santa calls out as he flies by: kept short, since the bubble only stays up a couple of seconds
+    static func santaLine(for d: GiftDelivery) -> String {
+        let item = GiftCatalog.item(d.item)
+        if d.preview {
+            return [
+                "Just a dress rehearsal! 🎭",
+                "Testing, testing… ho ho ho!",
+                "Quality check before the big night!",
+                "Practice run! Rudolph needs the cardio",
+                "Shh, this one's a test flight 🤫",
+                "Staging environment, ho ho ho!",
+                "Checking it twice, as one does 📜",
+                "No peeking! …okay, one peek",
+                "QA approved by the elves ✅",
+                "Trying out \(item.emoji) before it ships!",
+            ].randomElement()!
+        }
+        if d.secret {
+            return [
+                "Someone thinks you're great 🤫",
+                "From a mystery elf, ho ho ho!",
+                "My lips are sealed till Christmas 🤐",
+                "Who sent it? Not telling! 🎅",
+                "A secret admirer strikes again!",
+                "Top secret delivery! 🕵️",
+            ].randomElement()!
+        }
+        return [
+            "Ho ho ho! Special delivery!",
+            "Package for you, signed by \(d.from)!",
+            "\(d.from) sends their love! 🎁",
+            "Watch your head! Gift incoming!",
+            "Nice list confirmed ✅",
+            "Delivered with extra jingle 🔔",
+            "Fresh from the North Pole!",
+            "Merry Christmas from \(d.from)!",
+            "\(item.emoji) incoming! Ho ho ho!",
+        ].randomElement()!
+    }
+
+    private func launchBanner(_ text: String, from: String?) {
+        let rig = SleighRig()
+        let banner = SleighBanner(from.map { "\(text)   — \($0)" } ?? text)
+        let y0 = max(skyLow + 80, min(skyTop - 20, H * 0.58)), y1 = max(skyLow + 100, min(skyTop, H * 0.7))
+        let end = W + 380 + banner.width + 160
+        let f = Flight(node: rig.node, points: [pt(-360, y0), pt(W * 0.3, y1 + 50), pt(W * 0.7, y0 - 50), pt(end, y1)],
+                       speed: 230, animate: rig.animate)
+        f.tail = SleighRig.tail
+        f.mouth = SleighRig.head
+        f.line = ["Ho ho ho! Listen up!", "News from the North Pole!", "Hear ye, hear ye!",
+                  "Company-wide memo, ho ho ho!", "Reply-all from the sky! 📣", "This message brought to you by reindeer"].randomElement()!
+        f.laugh = true
+        f.banner = banner
+        scene.addChild(banner.rope)
+        scene.addChild(banner.node)
+        add(f)
+        if soundOn { SleighBellsSound.shared.play(seconds: Double(min(f.duration, 12))) }
+    }
+
+    private func launchThanks(from name: String, item: String) {
+        let rig = RudolphRig()
+        let lo = skyLow, hi = skyTop
+        let f = Flight(node: rig.node, points: [pt(-200, lo + 40), pt(W * 0.35, lo), pt(W * 0.6, hi), pt(W + 220, hi - 30)],
+                       speed: 320, animate: rig.animate)
+        f.hearts = true
+        f.tail = RudolphRig.tail
+        add(f, scale: 1.1)
+        let it = GiftCatalog.item(item)
+        scene.showTag("❤️ \(name) says thanks for the \(it.emoji) \(it.name)!", at: pt(W / 2, skyTop - 40))
+        if soundOn { SleighBellsSound.shared.play(seconds: 3, volume: 0.25) }
+    }
+
+    private func stepFlight(_ f: Flight, _ dt: CGFloat) {
+        f.time += dt
+        let u = min(1, f.time / f.duration)
+        let p = f.point(u), v = f.tangent(u)
+        f.node.position = pt(p.x, p.y + sin(clock * 3 + f.seed) * 5)
+        let a = max(-0.5, min(0.5, atan2(v.dy, abs(v.dx)) * 0.55))
+        f.node.zRotation = f.mirrored ? -a : a
+        f.animate(clock)
+
+        // Trail of sparkles (or hearts)
+        f.trailAcc += dt
+        let every: CGFloat = f.small ? 0.06 : 0.03
+        while f.trailAcc > every {
+            f.trailAcc -= every
+            trailBit(at: f.node.convert(f.tail, to: scene), hearts: f.hearts, small: f.small)
+        }
+
+        // Santa says something once he's well on screen
+        if let line = f.line, f.bubble == nil, p.x > W * 0.18, p.x < W * 0.82 {
+            f.line = nil
+            let b = speechBubble(line)
+            scene.addChild(b)
+            f.bubble = b
+            if f.laugh, soundOn { SantaLaughSound.shared.play(pan: Float(p.x / W * 2 - 1)) }
+        }
+        if let b = f.bubble {
+            f.bubbleAge += dt
+            b.position = f.node.convert(f.mouth, to: scene) + CGVector(dx: 0, dy: 22)
+            if f.bubbleAge > 2.2 {
+                b.run(.sequence([.fadeOut(withDuration: 0.3), .removeFromParent()]))
+                f.bubble = nil
+                f.bubbleAge = -999
+            }
+        }
+
+        // The banner trails behind on a rope
+        if let bn = f.banner {
+            let lagU = 110 / f.length
+            let back = f.point(u - lagU)
+            let pos = pt(back.x - bn.width / 2, back.y - 16 + sin(clock * 2.2 + f.seed) * 4)
+            bn.node.position = pos
+            let rp = CGMutablePath()
+            let from = f.node.convert(SleighRig.tail, to: scene)
+            let to = pt(pos.x + bn.width / 2, pos.y + 6)
+            rp.move(to: from)
+            rp.addQuadCurve(to: to, control: pt((from.x + to.x) / 2, min(from.y, to.y) - 14))
+            bn.rope.path = rp
+        }
+
+        // Drop the present
+        if let d = f.gift, !f.dropped, u >= f.dropAt {
+            f.dropped = true
+            f.onDrop?()
+            let start = f.node.convert(f.dropFrom, to: scene)
+            let g = DroppedGift(d, at: start)
+            g.targetX = landingSpot(near: start.x)
+            g.vx = (f.mirrored ? -1 : 1) * 70
+            scene.addChild(g.rig.node)
+            gifts.append(g)
+        }
+    }
+
+    private func trailBit(at p: CGPoint, hearts: Bool, small: Bool) {
+        let L = SnowmanLook.self
+        let n: SKShapeNode
+        if hearts {
+            n = SKShapeNode(path: L.heart(0, 0, rnd(3, 5.5)))
+            n.fillColor = [L.rgb(0.95, 0.2, 0.35), L.rgb(1, 0.5, 0.65), L.rgb(0.9, 0.1, 0.2)].randomElement()!
+        } else {
+            n = SKShapeNode(path: L.star(0, 0, rnd(2, small ? 3 : 4.6)))
+            n.fillColor = [L.gold, L.white, L.rgb(0.75, 0.9, 1), L.rgb(1, 0.95, 0.6)].randomElement()!
+        }
+        n.strokeColor = .clear
+        n.position = pt(p.x + rnd(-6, 6), p.y + rnd(-6, 6))
+        n.zPosition = 45.5
+        scene.addChild(n)
+        let life = TimeInterval(rnd(0.8, 1.4))
+        n.run(.sequence([.group([.moveBy(x: rnd(-12, 12), y: -rnd(20, 60), duration: life), .fadeOut(withDuration: life),
+                                 .scale(to: 0.3, duration: life), .rotate(byAngle: rnd(-2, 2), duration: life)]),
+                         .removeFromParent()]))
+    }
+
+    private func speechBubble(_ text: String) -> SKNode {
+        let L = SnowmanLook.self
+        let label = SKLabelNode(text: text)
+        label.fontName = "Helvetica-Bold"
+        label.fontSize = 13
+        label.fontColor = L.rgb(0.6, 0.05, 0.1)
+        label.verticalAlignmentMode = .center
+        let w = label.frame.width + 18, h: CGFloat = 24
+        let bubble = SKShapeNode(rect: CGRect(x: -w / 2, y: -h / 2, width: w, height: h), cornerRadius: 10)
+        bubble.fillColor = L.rgb(1, 1, 1, 0.96)
+        bubble.strokeColor = L.rgb(0.8, 0.2, 0.25)
+        bubble.lineWidth = 1.2
+        L.fill(bubble, L.poly([pt(-4, -h / 2 + 0.5), pt(4, -h / 2 + 0.5), pt(-2, -h / 2 - 7)]), L.rgb(1, 1, 1, 0.96))
+        bubble.addChild(label)
+        bubble.zPosition = 47.5
+        bubble.setScale(0.3)
+        bubble.run(.scale(to: 1, duration: 0.15))
+        return bubble
+    }
+
+    // MARK: Presents
+
+    /// Height of whatever a present rests on at x: the Dock or the snow at the bottom of the screen
+    private func groundY(_ x: CGFloat) -> CGFloat {
+        if scene.behindDock(x) {                 // never behind the Dock: on top of it, rounded ends included
+            if let d = scene.dockPile, let c = scene.dockCol(d, x) { return d.surface(c) }
+            if let r = scene.dockRect { return r.maxY }
+        }
+        if let g = scene.ground, let c = g.col(at: x) { return g.occ[c] ? g.topY : g.surface(c) }
+        return 0
+    }
+
+    /// A spot near x where a present lands in plain sight, not on top of another one
+    private func landingSpot(near x: CGFloat) -> CGFloat {
+        let margin: CGFloat = 60
+        for k in 0..<50 {
+            let c = min(max(x + rnd(-CGFloat(k) * 12 - 40, CGFloat(k) * 12 + 40), margin), W - margin)
+            if gifts.contains(where: { abs($0.targetX - c) < 70 }) { continue }
+            if scene.behindDock(c) { return c }
+            if let g = scene.ground, let col = g.col(at: c), !g.occ[col] { return c }
+        }
+        return min(max(x, margin), W - margin)
+    }
+
+    private func stepGift(_ g: DroppedGift, _ dt: CGFloat) {
+        g.time += dt
+        switch g.state {
+        case .tossed:
+            g.vy -= 420 * dt
+            g.pos.x += g.vx * dt
+            g.pos.y += g.vy * dt
+            g.rig.node.zRotation += dt * 4 * (g.vx >= 0 ? -1 : 1)
+            if g.time > 0.5 {
+                g.state = .floating
+                g.rig.openChute()
+            }
+        case .floating:
+            g.vy += (-80 - g.vy) * min(1, dt * 3)
+            g.pos.y += g.vy * dt
+            g.pos.x += (g.targetX - g.pos.x) * min(1, dt * 0.9)
+            let sway = sin(g.time * 2.3) * 0.2
+            g.rig.node.zRotation += (sway - g.rig.node.zRotation) * min(1, dt * 4)
+            let gy = groundY(g.pos.x)
+            if g.pos.y <= gy { land(g, at: gy) }
+        case .landed:
+            g.pos.y += (groundY(g.pos.x) - g.pos.y) * min(1, dt * 5)     // sinks as the snow under it melts
+            g.wiggleIn -= dt
+            if g.wiggleIn <= 0 {
+                g.wiggleIn = rnd(4, 7)
+                g.rig.wiggle()
+            }
+        case .opening, .leaving:
+            break
+        }
+        g.rig.node.position = g.pos
+    }
+
+    private func land(_ g: DroppedGift, at y: CGFloat) {
+        g.state = .landed
+        g.pos.y = y
+        g.rig.node.run(.rotate(toAngle: 0, duration: 0.15))
+        g.rig.collapseChute()
+        g.rig.bounce()
+        if scene.snowPlay {
+            for _ in 0..<10 {
+                scene.spawnClump(at: pt(g.pos.x + rnd(-14, 14), y + 3), vel: CGVector(dx: rnd(-110, 110), dy: rnd(60, 170)),
+                                 sourceID: SnowScene.elfID)
+            }
+        }
+        if let snd = NSSound(named: "Pop")?.copy() as? NSSound { snd.volume = 0.5; snd.play() }
+        let d = g.delivery
+        let who = d.preview ? "Preview" : (d.secret && !d.isRevealed ? "From a Secret Santa" : "From \(d.from)")
+        let hint = SKNode()
+        let label = SKLabelNode(text: "🎁 \(who) · click to open")
+        label.fontName = "Helvetica-Bold"
+        label.fontSize = 11
+        label.fontColor = .white
+        label.verticalAlignmentMode = .center
+        let bg = SKShapeNode(rect: CGRect(x: -label.frame.width / 2 - 9, y: -10, width: label.frame.width + 18, height: 20), cornerRadius: 10)
+        bg.fillColor = SnowmanLook.rgb(0.7, 0.08, 0.12, 0.85)
+        bg.strokeColor = .clear
+        bg.addChild(label)
+        hint.addChild(bg)
+        // keep the hint on screen even when the present is near the edge
+        let half = label.frame.width / 2 + 12
+        hint.position = pt(min(max(0, half - g.pos.x), W - half - g.pos.x), 62)
+        hint.alpha = 0
+        hint.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 7), .fadeOut(withDuration: 0.6), .removeFromParent()]))
+        g.rig.node.addChild(hint)
+        g.hint = hint
+    }
+
+    private func open(_ g: DroppedGift) {
+        g.state = .opening
+        g.hint?.removeFromParent()
+        g.rig.open()
+        if let snd = NSSound(named: "Pop")?.copy() as? NSSound { snd.play() }
+        let at = pt(g.pos.x, g.pos.y + 30)
+        scene.run(.sequence([.wait(forDuration: 0.5), .run { [weak self] in
+            self?.confetti(at: at)
+            if let snd = NSSound(named: "Glass")?.copy() as? NSSound { snd.volume = 0.4; snd.play() }
+        }]))
+        scene.run(.sequence([.wait(forDuration: 1.25), .run { [weak self] in self?.openCard(g.delivery, over: g) }]))
+    }
+
+    private func confetti(at p: CGPoint) {
+        let L = SnowmanLook.self
+        let colors = [L.rgb(0.9, 0.12, 0.16), L.gold, L.rgb(0.13, 0.6, 0.3), L.white, L.rgb(1, 0.5, 0.7), L.rgb(0.4, 0.7, 1)]
+        for k in 0..<46 {
+            let n: SKShapeNode = k % 3 == 0 ? SKShapeNode(path: L.star(0, 0, rnd(2.5, 4)))
+                                             : SKShapeNode(rect: CGRect(x: -1.5, y: -3, width: 3, height: 6), cornerRadius: 1)
+            n.fillColor = colors.randomElement()!
+            n.strokeColor = .clear
+            n.position = p
+            n.zPosition = 48
+            scene.addChild(n)
+            let up = SKAction.moveBy(x: rnd(-150, 150), y: rnd(60, 230), duration: 0.55)
+            up.timingMode = .easeOut
+            let down = SKAction.group([.moveBy(x: rnd(-30, 30), y: -rnd(90, 170), duration: 1.0), .fadeOut(withDuration: 1.0)])
+            down.timingMode = .easeIn
+            n.run(.sequence([.group([.sequence([up, down]), .rotate(byAngle: rnd(-9, 9), duration: 1.55)]), .removeFromParent()]))
+        }
+        let ring = SKShapeNode(circleOfRadius: 10)
+        ring.strokeColor = L.gold
+        ring.lineWidth = 2.5
+        ring.fillColor = .clear
+        ring.position = p
+        ring.zPosition = 48
+        scene.addChild(ring)
+        ring.run(.sequence([.group([.scale(to: 6, duration: 0.55), .fadeOut(withDuration: 0.55)]), .removeFromParent()]))
+    }
+
+    private func openCard(_ d: GiftDelivery, over g: DroppedGift?) {
+        if card != nil { closeCard() }
+        let c = GiftCard(d, canThank: !d.preview && !d.thanked)
+        let x = min(max(g?.pos.x ?? W / 2, c.width / 2 + 16), W - c.width / 2 - 16)
+        let top = min(H, scene.menuBottom) - 12
+        var y = g.map { $0.pos.y + 92 + c.height / 2 } ?? H / 2
+        y = min(y, top - c.height / 2)
+        y = max(y, c.height / 2 + 12)
+        c.node.position = pt(x, y)
+        scene.addChild(c.node)
+        c.unfold()
+        card = c
+        cardGift = g
+        cardDelivery = d
+    }
+
+    private func closeCard() {
+        card?.fold()
+        card = nil
+        if let g = cardGift {
+            g.state = .leaving
+            g.rig.leave()
+            scene.run(.wait(forDuration: 0.7)) { g.gone = true }
+        }
+        cardGift = nil
+        cardDelivery = nil
+    }
+
+    private func sayThanks() {
+        guard let c = card, var d = cardDelivery, !d.preview else { return }
+        d.thanked = true
+        cardDelivery = d
+        GiftLog.update(d.id) { $0.thanked = true }
+        SantaShow.onThanks?(d)
+        c.markThanked()
+        let L = SnowmanLook.self
+        let base = scene.convert(c.thanksCenter, from: c.node)
+        for _ in 0..<10 {
+            let h = SKShapeNode(path: L.heart(0, 0, rnd(4, 7)))
+            h.fillColor = [L.rgb(0.95, 0.2, 0.35), L.rgb(1, 0.5, 0.65)].randomElement()!
+            h.strokeColor = .clear
+            h.position = base
+            h.zPosition = 57
+            scene.addChild(h)
+            let life = TimeInterval(rnd(0.9, 1.5))
+            h.run(.sequence([.group([.moveBy(x: rnd(-50, 50), y: rnd(50, 120), duration: life), .fadeOut(withDuration: life),
+                                     .scale(to: 1.4, duration: life)]), .removeFromParent()]))
+        }
+        scene.run(.wait(forDuration: 1.8)) { [weak self] in
+            if let self = self, self.card === c { self.closeCard() }
+        }
+    }
+}
+
+private func + (p: CGPoint, v: CGVector) -> CGPoint { CGPoint(x: p.x + v.dx, y: p.y + v.dy) }
 
 // MARK: - Christmas music
 
@@ -5525,7 +7402,7 @@ final class ChristmasMusic {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     var windows: [OverlayWindow] = []
     var catchers: [OverlayWindow] = []    // click catchers above the menu bar, one per screen
     var scenes: [SnowScene] = []
@@ -5550,6 +7427,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var snowmanMenu: NSMenu!
     var fightsItem: NSMenuItem!
     var fightsOn: Bool { UserDefaults.standard.bool(forKey: "fights") }
+    var giftsOn: Bool { UserDefaults.standard.bool(forKey: "gifts") }
+    var giftsItem: NSMenuItem!
+    var dockAccessItem: NSMenuItem!
+    var hammerAwayItem: NSMenuItem!
+    var santaSoundItem: NSMenuItem!
+    var problemsSeparator: NSMenuItem!
+    var mainMenu: NSMenu!
+    var moodItems: [NSMenuItem] = []
+    var customMoodItem: NSMenuItem!
+    let dockHelper = DockHelper()
+    var giftMenu: NSMenu!
+    var receivedMenu: NSMenu!
     var nameItem: NSMenuItem!
     /// The name friends see (in their menu and on the "from …" tag); set from the ❄︎ menu
     var myName: String {
@@ -5559,13 +7448,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("❄︎ Snowgody started (snowmen speak in their role's voice)")
-        UserDefaults.standard.register(defaults: ["frost": true, "fights": true, "music": true])
+        UserDefaults.standard.register(defaults: ["frost": true, "fights": true, "music": true, "gifts": true])
         buildWindows()
 
         setupMenu()
         updateMusic()
+        dockHelper.onFixed = { [weak self] in self?.celebrateDock() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.offerDockHelper() }
         net.onReceive = { [weak self] m in self?.caught(m) }
-        if fightsOn { net.start(name: myName) }
+        if fightsOn || giftsOn { net.start(name: myName) }
+        SantaShow.onThanks = { [weak self] d in
+            guard let self = self else { return }
+            if !self.net.send(["v": 1, "kind": "thanks", "id": d.id, "item": d.item, "from": self.myName], to: d.from) {
+                self.activeScene().map { $0.showTag("Couldn't reach \(d.from) right now, so your thanks didn't arrive", at: CGPoint(x: $0.size.width / 2, y: $0.size.height / 2)) }
+            }
+        }
+        // Secret Santas are revealed on Christmas Day: check now and then
+        secretSantaTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.revealSecretSantas() }     // timers on the main run loop fire on the main thread
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.revealSecretSantas() }
         // Show the how-to-play tips once, the very first time the app opens
         if !UserDefaults.standard.bool(forKey: "seenGuide") {
             UserDefaults.standard.set(true, forKey: "seenGuide")
@@ -5589,8 +7491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Safety net: every 2 seconds, if the snow should be falling but rendering is still stopped
         // (a missed wake-up notification, a display that came back differently...), start it again.
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.checkRendering()
-            self?.frostTick(2)
+            MainActor.assumeIsolated {
+                self?.checkRendering()
+                self?.frostTick(2)
+            }
         }
 
         // Screen lock / unlock (these don't always come with a session change)
@@ -5681,12 +7585,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if musicOn && !userPaused && sessionActive && CGDisplayIsAsleep(CGMainDisplayID()) == 0 { music.play() } else { music.stop() }
     }
 
-    @objc func toggleMusic() {
-        UserDefaults.standard.set(!musicOn, forKey: "music")
-        musicItem.state = musicOn ? .on : .off
-        updateMusic()
-    }
-
     // MARK: Frost
 
     /// While nobody touches the mouse or keyboard, frost slowly creeps in from the edges; while you use the Mac it melts
@@ -5716,13 +7614,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyAway()
     }
 
-    @objc func toggleFrost() {
-        let on = !frostOn
-        UserDefaults.standard.set(on, forKey: "frost")
-        frostItem.state = on ? .on : .off
-        if !on { for s in scenes { s.clearFrost() } }
-    }
-
     @objc func freezeNow() {
         for s in scenes { s.addFrost(1) }
     }
@@ -5745,8 +7636,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Something arrived from a friend: show it on the screen you're looking at
     func caught(_ m: Incoming) {
+        switch m {
+        case .gift, .thanks, .announce:
+            if giftsOn { deliverOrKeep(m) }
+            return
+        default:
+            break
+        }
         guard fightsOn, !userPaused else { return }
-        guard let sc = scenes.first(where: { CGRect(origin: .zero, size: $0.size).contains($0.mouse()) }) ?? scenes.first else { return }
+        guard let sc = activeScene() else { return }
         switch m {
         case let .ball(r, from):
             sc.catchSnowball(r: r, from: from)
@@ -5754,14 +7652,230 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let f = (0..<SnowmanLook.faceCount).contains(face) ? face : Int.random(in: 0..<SnowmanLook.faceCount)
             let o = (0..<SnowmanLook.outfitCount).contains(outfit) ? outfit : Int.random(in: 0..<SnowmanLook.outfitCount)
             sc.catchSnowman(face: f, outfit: o, radii: radii, from: from)
+        default:
+            break
         }
     }
 
-    @objc func toggleFights() {
-        let on = !fightsOn
-        UserDefaults.standard.set(on, forKey: "fights")
-        fightsItem.state = on ? .on : .off
-        if on { net.start(name: myName) } else { net.stop(); throwTarget = nil }
+    // MARK: Gifts, Secret Santa and sleigh messages
+
+    static let selfTarget = "\u{1}yourself"         // the "Yourself (preview)" entry in the gift menu
+    var pending: [Incoming] = []                    // gifts and sleighs that arrived while you were away
+    var secretSantaTimer: Timer?
+
+    /// Is anyone looking? (Not paused, locked, asleep or away.)
+    var canShowNow: Bool {
+        !userPaused && sessionActive && awaySince == nil && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
+
+    /// The screen the mouse is on
+    func activeScene() -> SnowScene? {
+        scenes.first(where: { CGRect(origin: .zero, size: $0.size).contains($0.mouse()) }) ?? scenes.first
+    }
+
+    /// Show a gift, thank-you or sleigh message now, or keep it until you're back
+    func deliverOrKeep(_ m: Incoming) {
+        guard canShowNow else {
+            if pending.count < 30 { pending.append(m) }
+            return
+        }
+        show(m)
+    }
+
+    func show(_ m: Incoming) {
+        guard let sc = activeScene() else { return }
+        switch m {
+        case let .gift(d):
+            GiftLog.add(d)
+            sc.santa.deliver(d)
+        case let .thanks(item, from):
+            sc.santa.thanks(from: from, item: item)
+        case let .announce(text, from):
+            sc.santa.announce(text, from: from)
+        default:
+            break
+        }
+    }
+
+    /// Back at the screen: everything that arrived meanwhile flies in, one after another
+    func deliverPending() {
+        let list = pending
+        pending = []
+        for (i, m) in list.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2 + Double(i) * 0.5) { [weak self] in self?.deliverOrKeep(m) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.revealSecretSantas() }
+    }
+
+    /// On Christmas Day, a sleigh flies by to tell you who each of your Secret Santas was
+    func revealSecretSantas() {
+        guard giftsOn, canShowNow, let sc = activeScene() else { return }
+        for d in GiftLog.all where d.secret && !d.revealed && Date() >= d.revealDate {
+            GiftLog.update(d.id) { $0.revealed = true }
+            let it = GiftCatalog.item(d.item)
+            sc.santa.announce("🎅 Psst… your Secret Santa was \(d.from)! (\(it.emoji) \(it.name))", from: nil)
+        }
+    }
+
+    func giftMessage(_ d: GiftDelivery) -> [String: Any] {
+        ["v": 1, "kind": "gift", "id": d.id, "item": d.item, "wrap": d.wrap, "note": d.note, "secret": d.secret, "from": myName]
+    }
+
+    @objc func toggleGifts() {
+        let on = !giftsOn
+        UserDefaults.standard.set(on, forKey: "gifts")
+        refreshMainMenu()
+        if on { net.start(name: myName) } else if !fightsOn { net.stop() }
+    }
+
+    /// A small swatch of wrapping paper for the menu
+    func swatch(_ w: GiftWrap) -> NSImage {
+        NSImage(size: NSSize(width: 20, height: 14), flipped: false) { r in
+            w.paper.setFill()
+            NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3).fill()
+            if let s = w.stripes { s.setFill(); for x in stride(from: 2.0, to: 20.0, by: 6.0) { NSRect(x: x, y: 0, width: 2, height: 14).fill() } }
+            if let d = w.dots { d.setFill(); for (x, y) in [(4.0, 4.0), (15.0, 10.0), (15.0, 3.0), (4.0, 10.0)] { NSBezierPath(ovalIn: NSRect(x: x - 1, y: y - 1, width: 2, height: 2)).fill() } }
+            w.ribbon.setFill()
+            NSRect(x: 8.5, y: 0, width: 3, height: 14).fill()
+            return true
+        }
+    }
+
+    /// The little window where you pick the present, the wrapping and write a note
+    func composeGift(to name: String, preview: Bool) -> GiftDelivery? {
+        let alert = NSAlert()
+        alert.messageText = preview ? "Preview a gift 🎁" : "Send a gift to \(name) 🎁"
+        alert.informativeText = preview
+            ? "Santa flies it across your own screen, so you can see what your teammates will get."
+            : "Santa flies it over and drops it on \(name)'s screen. They click it to open it."
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 150))
+        func label(_ s: String, y: CGFloat) {
+            let l = NSTextField(labelWithString: s)
+            l.frame = NSRect(x: 0, y: y, width: 74, height: 20)
+            l.alignment = .right
+            v.addSubview(l)
+        }
+        label("Gift:", y: 124)
+        let itemPop = NSPopUpButton(frame: NSRect(x: 80, y: 119, width: 316, height: 26))
+        for it in GiftCatalog.items { itemPop.addItem(withTitle: "\(it.emoji)  \(it.name) — \(it.blurb)") }
+        itemPop.selectItem(at: GiftCatalog.items.firstIndex { $0.id == UserDefaults.standard.string(forKey: "lastGiftItem") } ?? 0)
+        v.addSubview(itemPop)
+        label("Wrapping:", y: 92)
+        let wrapPop = NSPopUpButton(frame: NSRect(x: 80, y: 87, width: 200, height: 26))
+        for w in GiftCatalog.wraps {
+            wrapPop.addItem(withTitle: w.name)
+            wrapPop.lastItem?.image = swatch(w)
+        }
+        wrapPop.selectItem(at: min(UserDefaults.standard.integer(forKey: "lastGiftWrap"), GiftCatalog.wraps.count - 1))
+        v.addSubview(wrapPop)
+        label("Note:", y: 58)
+        let note = NSTextField(frame: NSRect(x: 82, y: 56, width: 312, height: 24))
+        note.placeholderString = "A few kind words (optional, up to 140 letters)"
+        v.addSubview(note)
+        let secret = NSButton(checkboxWithTitle: "Send as a Secret Santa 🤫", target: nil, action: nil)
+        secret.frame = NSRect(x: 80, y: 27, width: 316, height: 22)
+        secret.state = UserDefaults.standard.bool(forKey: "lastGiftSecret") ? .on : .off
+        v.addSubview(secret)
+        let secretHint = NSTextField(wrappingLabelWithString: "Your name stays hidden until Christmas Day, when a sleigh flies by to reveal who sent it.")
+        secretHint.font = .systemFont(ofSize: 11)
+        secretHint.textColor = .secondaryLabelColor
+        secretHint.frame = NSRect(x: 100, y: 0, width: 296, height: 27)
+        v.addSubview(secretHint)
+        alert.accessoryView = v
+        alert.addButton(withTitle: preview ? "Preview 🎅" : "Send with Santa 🎅")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.initialFirstResponder = note
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let item = GiftCatalog.items[max(0, itemPop.indexOfSelectedItem)]
+        UserDefaults.standard.set(item.id, forKey: "lastGiftItem")
+        UserDefaults.standard.set(wrapPop.indexOfSelectedItem, forKey: "lastGiftWrap")
+        UserDefaults.standard.set(secret.state == .on, forKey: "lastGiftSecret")
+        let text = SnowNet.clean(note.stringValue, max: 140)
+        return GiftDelivery(id: UUID().uuidString, item: item.id, wrap: max(0, wrapPop.indexOfSelectedItem), note: text,
+                            from: myName, secret: secret.state == .on, received: Date(), preview: preview)
+    }
+
+    @objc func sendGift(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? String else { return }
+        let preview = target == Self.selfTarget
+        guard preview || net.peers[target] != nil else { return }
+        guard let d = composeGift(to: target, preview: preview) else { return }
+        if preview { deliverOrKeep(.gift(d)); return }
+        if net.send(giftMessage(d), to: target) {
+            activeScene()?.santa.departure(to: target, secret: d.secret)
+        } else {
+            let a = NSAlert()
+            a.messageText = "Santa couldn't find \(target) 🎅"
+            a.informativeText = "Their Mac may have gone to sleep or left the network. Try again in a moment."
+            a.runModal()
+        }
+    }
+
+    /// A banner on Santa's sleigh, flown across every teammate's screen (and yours)
+    @objc func sendAnnouncement() {
+        let alert = NSAlert()
+        alert.messageText = "Sleigh message to everyone 🛷"
+        let n = net.peers.count
+        alert.informativeText = n == 0
+            ? "No teammates nearby right now, so only you will see it."
+            : "Santa flies your message across the screens of \(n == 1 ? "1 teammate" : "\(n) teammates"), signed with your name."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.placeholderString = "Team lunch at 1! 🍕  (up to 90 letters)"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Send the Sleigh 🛷")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let text = SnowNet.clean(field.stringValue, max: 90)
+        guard !text.isEmpty else { return }
+        for name in net.peers.keys { net.send(["v": 1, "kind": "announce", "text": text, "from": myName], to: name) }
+        deliverOrKeep(.announce(text: text, from: myName))
+    }
+
+    @objc func showReceivedGift(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let d = GiftLog.all.first(where: { $0.id == id }) else { return }
+        activeScene()?.santa.showCard(d)
+    }
+
+    func buildGiftMenu(_ menu: NSMenu, names: [String]) {
+        let me = NSMenuItem(title: "Yourself (preview) 👀", action: #selector(sendGift(_:)), keyEquivalent: "")
+        me.target = self
+        me.representedObject = Self.selfTarget
+        menu.addItem(me)
+        menu.addItem(.separator())
+        for n in names {
+            let it = NSMenuItem(title: n, action: #selector(sendGift(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = n
+            menu.addItem(it)
+        }
+        if names.isEmpty {
+            let it = NSMenuItem(title: giftsOn || fightsOn ? "No teammates nearby yet" : "Gifts & Sleighs is off", action: nil, keyEquivalent: "")
+            it.isEnabled = false
+            menu.addItem(it)
+        }
+    }
+
+    func buildReceivedMenu(_ menu: NSMenu) {
+        let list = GiftLog.all.reversed()
+        let df = DateFormatter()
+        df.dateFormat = "MMM d"
+        for d in list {
+            let it = GiftCatalog.item(d.item)
+            let who = d.isRevealed ? d.from : "a Secret Santa 🤫"
+            let item = NSMenuItem(title: "\(it.emoji)  \(it.name) from \(who) · \(df.string(from: d.received))",
+                                  action: #selector(showReceivedGift(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = d.id
+            menu.addItem(item)
+        }
+        if list.isEmpty {
+            let it = NSMenuItem(title: "No gifts yet. Maybe send one first? 😉", action: nil, keyEquivalent: "")
+            it.isEnabled = false
+            menu.addItem(it)
+        }
     }
 
     @objc func setName() {
@@ -5778,7 +7892,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         UserDefaults.standard.set(field.stringValue, forKey: "fightName")
         nameItem.title = "Your Name: \(myName)…"
-        if fightsOn { net.stop(); net.start(name: myName) }    // show up under the new name
+        if fightsOn || giftsOn { net.stop(); net.start(name: myName) }    // show up under the new name
     }
 
     @objc func pickTarget(_ sender: NSMenuItem) {
@@ -5823,6 +7937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for v in skViews { v.isPaused = false }
         for w in windows + catchers { w.orderFrontRegardless() }
         updateMusic()
+        deliverPending()
     }
 
     func checkRendering() {
@@ -5838,87 +7953,259 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .baselineOffset: -1.5,
         ])
         let menu = NSMenu()
-
-        pauseItem = NSMenuItem(title: "Pause Snow", action: #selector(togglePause), keyEquivalent: "p")
-        pauseItem.target = self
-        menu.addItem(pauseItem)
-
-        let amount = NSMenuItem(title: "Snow Amount", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for (title, n) in [("Light", 120), ("Medium", 260), ("Heavy", 500)] {
-            let it = NSMenuItem(title: title, action: #selector(setAmount(_:)), keyEquivalent: "")
+        mainMenu = menu
+        menu.delegate = self                      // refreshes the moods and warnings each time it opens
+        @discardableResult func item(_ title: String, _ action: Selector?, _ key: String = "", in m: NSMenu) -> NSMenuItem {
+            let it = NSMenuItem(title: title, action: action, keyEquivalent: key)
             it.target = self
+            m.addItem(it)
+            return it
+        }
+        func submenu(_ title: String, in m: NSMenu) -> NSMenu {
+            let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            it.submenu = sub
+            m.addItem(it)
+            return sub
+        }
+        func header(_ title: String, in m: NSMenu) {
+            let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            it.attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.boldSystemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
+            it.isEnabled = false
+            m.addItem(it)
+        }
+
+        // Problems you can fix, shown only while they're there
+        dockAccessItem = item("⚠️  Snow Falling Behind the Dock? Fix It…", #selector(showDockHelper), in: menu)
+        hammerAwayItem = item("🔨  Put the Hammer Away (clicks reach your apps again)", #selector(toggleHammer), in: menu)
+        problemsSeparator = .separator()
+        menu.addItem(problemsSeparator)
+
+        // Moods: one click sets a whole bundle of switches
+        header("Mood", in: menu)
+        for mood in Mood.allCases {
+            let it = item(mood.title, #selector(pickMood(_:)), in: menu)
+            it.tag = mood.rawValue
+            it.toolTip = mood.detail
+            moodItems.append(it)
+        }
+        customMoodItem = NSMenuItem(title: "🎛  Your Own Mix", action: nil, keyEquivalent: "")
+        customMoodItem.isEnabled = false
+        customMoodItem.state = .on
+        customMoodItem.toolTip = "You've changed switches under Customize. Pick a mood above to go back to one."
+        menu.addItem(customMoodItem)
+        menu.addItem(.separator())
+
+        pauseItem = item("Pause Snow", #selector(togglePause), "p", in: menu)
+        let sub = submenu("Snow Amount", in: menu)
+        for (title, n) in [("Light", 120), ("Medium", 260), ("Heavy", 500)] {
+            let it = item(title, #selector(setAmount(_:)), in: sub)
             it.tag = n
             it.state = (n == Cfg.targetFlakes) ? .on : .off
-            sub.addItem(it)
             amountItems.append(it)
         }
-        amount.submenu = sub
-        menu.addItem(amount)
-
-        snowPlayItem = NSMenuItem(title: "Snow Piles & Snowballs ⛄️", action: #selector(toggleSnowPlay), keyEquivalent: "s")
-        snowPlayItem.target = self
-        snowPlayItem.state = ((UserDefaults.standard.object(forKey: "snowPlay") as? Bool) ?? true) ? .on : .off
-        menu.addItem(snowPlayItem)
-
-        musicItem = NSMenuItem(title: "Christmas Music 🎵", action: #selector(toggleMusic), keyEquivalent: "m")
-        musicItem.target = self
-        musicItem.state = musicOn ? .on : .off
-        menu.addItem(musicItem)
-
-        lightsItem = NSMenuItem(title: "Fairy Lights ✨", action: #selector(toggleLights), keyEquivalent: "l")
-        lightsItem.target = self
-        lightsItem.state = UserDefaults.standard.bool(forKey: "fairyLights") ? .on : .off
-        menu.addItem(lightsItem)
-
-        elfItem = NSMenuItem(title: "Snow-Shoveling Elf", action: #selector(toggleElf), keyEquivalent: "e")
-        elfItem.target = self
-        elfItem.state = ((UserDefaults.standard.object(forKey: "elf") as? Bool) ?? true) ? .on : .off
-        menu.addItem(elfItem)
-
-        frostItem = NSMenuItem(title: "Frost When Away 🧊", action: #selector(toggleFrost), keyEquivalent: "")
-        frostItem.target = self
-        frostItem.state = frostOn ? .on : .off
-        menu.addItem(frostItem)
-
-        let freeze = NSMenuItem(title: "Freeze Screen Now", action: #selector(freezeNow), keyEquivalent: "f")
-        freeze.target = self
-        menu.addItem(freeze)
-        hammerItem = NSMenuItem(title: "Hammer 🔨", action: #selector(toggleHammer), keyEquivalent: "h")
-        hammerItem.target = self
-        menu.addItem(hammerItem)
-
         menu.addItem(.separator())
-        fightsItem = NSMenuItem(title: "Snowball Fights 🎯", action: #selector(toggleFights), keyEquivalent: "")
-        fightsItem.target = self
-        fightsItem.state = fightsOn ? .on : .off
-        menu.addItem(fightsItem)
-        let throwItem = NSMenuItem(title: "Throw Snowballs At", action: nil, keyEquivalent: "")
+
+        // The team: the two favorites right here, everything else one level down
+        let giftItem = NSMenuItem(title: "Send a Gift To 🎁", action: nil, keyEquivalent: "")
+        giftMenu = NSMenu()
+        giftMenu.delegate = self
+        giftItem.submenu = giftMenu
+        menu.addItem(giftItem)
+        item("Sleigh Message to Everyone… 🛷", #selector(sendAnnouncement), in: menu)
+        let team = submenu("Team Fun 👋", in: menu)
+        let throwItem = NSMenuItem(title: "Throw Snowballs At 🎯", action: nil, keyEquivalent: "")
         throwMenu = NSMenu()
         throwMenu.delegate = self
         throwItem.submenu = throwMenu
-        menu.addItem(throwItem)
-        nameItem = NSMenuItem(title: "Your Name: \(myName)…", action: #selector(setName), keyEquivalent: "")
-        nameItem.target = self
-        menu.addItem(nameItem)
-        let snowItem = NSMenuItem(title: "Send Snowman To", action: nil, keyEquivalent: "")
+        team.addItem(throwItem)
+        let snowItem = NSMenuItem(title: "Send Snowman To ⛄️", action: nil, keyEquivalent: "")
         snowmanMenu = NSMenu()
         snowmanMenu.delegate = self
         snowItem.submenu = snowmanMenu
-        menu.addItem(snowItem)
+        team.addItem(snowItem)
+        let received = NSMenuItem(title: "Gifts You've Received", action: nil, keyEquivalent: "")
+        receivedMenu = NSMenu()
+        receivedMenu.delegate = self
+        received.submenu = receivedMenu
+        team.addItem(received)
+        team.addItem(.separator())
+        nameItem = item("Your Name: \(myName)…", #selector(setName), in: team)
+        team.addItem(.separator())
+        header("Teammates can send me", in: team)
+        fightsItem = item("Snowballs 🎯", #selector(toggleFights), in: team)
+        giftsItem = item("Gifts & Sleigh Messages 🎁", #selector(toggleGifts), in: team)
+
+        let play = submenu("Play 🎮", in: menu)
+        hammerItem = item("Hammer 🔨", #selector(toggleHammer), "h", in: play)
+        item("Freeze the Screen 🧊", #selector(freezeNow), "f", in: play)
+        item("Clear All Snow 🧹", #selector(clearSnow), "c", in: play)
+
+        let custom = submenu("Customize ⚙︎", in: menu)
+        snowPlayItem = item("Snow Piles & Snowballs ⛄️", #selector(toggleSnowPlay), "s", in: custom)
+        musicItem = item("Christmas Music 🎵", #selector(toggleMusic), "m", in: custom)
+        santaSoundItem = item("Santa's Ho Ho Ho & Sleigh Bells 🔔", #selector(toggleSantaSounds), in: custom)
+        lightsItem = item("Fairy Lights ✨", #selector(toggleLights), "l", in: custom)
+        elfItem = item("Snow-Shoveling Elf 🧝", #selector(toggleElf), "e", in: custom)
+        frostItem = item("Frost When You're Away 🧊", #selector(toggleFrost), in: custom)
         menu.addItem(.separator())
 
-        let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "c")
-        clear.target = self
-        menu.addItem(clear)
-
-        let guide = NSMenuItem(title: "How to Play ❔", action: #selector(showGuide), keyEquivalent: "")
-        guide.target = self
-        menu.addItem(guide)
-
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item("How to Play ❔", #selector(showGuide), in: menu)
+        menu.addItem(NSMenuItem(title: "Quit Snowgody", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
+        refreshMainMenu()
+    }
+
+    // MARK: Moods
+
+    /// Three ready-made bundles of switches, so nobody has to go through them one by one
+    enum Mood: Int, CaseIterable {
+        case christmas, cozy, work
+        var title: String {
+            switch self {
+            case .christmas: return "🎄  Full Christmas"
+            case .cozy: return "☕️  Cozy & Quiet"
+            case .work: return "💼  Work Mode"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .christmas: return "Everything on: snow piles and snowballs, music, fairy lights, the elf, frost and snowball fights"
+            case .cozy: return "Snow piles, fairy lights and the elf, without the music or the frost"
+            case .work: return "The snow just falls: nothing piles up, no music, lights, elf, frost or incoming snowballs. Gifts still arrive"
+            }
+        }
+        /// piles, music, lights, elf, frost, snowball fights
+        var switches: [Bool] {
+            switch self {
+            case .christmas: return [true, true, true, true, true, true]
+            case .cozy: return [true, false, true, true, false, true]
+            case .work: return [false, false, false, false, false, false]
+            }
+        }
+    }
+
+    var snowPlayOn: Bool { (UserDefaults.standard.object(forKey: "snowPlay") as? Bool) ?? true }
+    var lightsOn: Bool { UserDefaults.standard.bool(forKey: "fairyLights") }
+    var elfOn: Bool { (UserDefaults.standard.object(forKey: "elf") as? Bool) ?? true }
+    var currentSwitches: [Bool] { [snowPlayOn, musicOn, lightsOn, elfOn, frostOn, fightsOn] }
+
+    @objc func pickMood(_ sender: NSMenuItem) {
+        guard let mood = Mood(rawValue: sender.tag) else { return }
+        let s = mood.switches
+        setSnowPlay(s[0])
+        setMusic(s[1])
+        setLights(s[2])
+        setElf(s[3])
+        setFrost(s[4])
+        setFights(s[5])
+        if let sc = activeScene() {
+            let line: String
+            switch mood {
+            case .christmas: line = "🎄 Full Christmas! Let it snow!"
+            case .cozy: line = "☕️ Cozy & quiet"
+            case .work: line = "💼 Work mode: the snow just falls"
+            }
+            sc.showTag(line, at: CGPoint(x: sc.size.width / 2, y: sc.menuBottom - 40))
+        }
+        refreshMainMenu()
+    }
+
+    /// Ticks the mood that matches the switches (or "Your Own Mix") and shows only the problems that are there
+    func refreshMainMenu() {
+        let now = currentSwitches
+        var matched = false
+        for it in moodItems {
+            let on = Mood(rawValue: it.tag)?.switches == now
+            it.state = on ? .on : .off
+            matched = matched || on
+        }
+        customMoodItem?.isHidden = matched
+        snowPlayItem?.state = snowPlayOn ? .on : .off
+        musicItem?.state = musicOn ? .on : .off
+        santaSoundItem?.state = ((UserDefaults.standard.object(forKey: "santaSounds") as? Bool) ?? true) ? .on : .off
+        lightsItem?.state = lightsOn ? .on : .off
+        elfItem?.state = elfOn ? .on : .off
+        frostItem?.state = frostOn ? .on : .off
+        fightsItem?.state = fightsOn ? .on : .off
+        giftsItem?.state = giftsOn ? .on : .off
+        let trusted = AXIsProcessTrusted()
+        if trusted { UserDefaults.standard.set(true, forKey: "hadAccessibility") }
+        dockAccessItem?.isHidden = trusted
+        let hammer = hammerItem?.state == .on
+        hammerAwayItem?.isHidden = !hammer
+        problemsSeparator?.isHidden = trusted && !hammer
+    }
+
+    // MARK: Switches (each mood sets several at once)
+
+    func setSnowPlay(_ on: Bool) {
+        guard on != snowPlayOn else { return }      // turning it off clears the snow, so only when it changes
+        UserDefaults.standard.set(on, forKey: "snowPlay")
+        for s in scenes { s.setSnowPlay(on) }
+        refreshMainMenu()
+    }
+    func setMusic(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "music")
+        updateMusic()
+        refreshMainMenu()
+    }
+    func setLights(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "fairyLights")
+        for s in scenes where s.lightsOn != on { s.setLights(on) }
+        refreshMainMenu()
+    }
+    func setElf(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "elf")
+        for s in scenes where s.elfOn != on { s.setElf(on) }
+        refreshMainMenu()
+    }
+    func setFrost(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "frost")
+        if !on { for s in scenes { s.clearFrost() } }
+        refreshMainMenu()
+    }
+    func setFights(_ on: Bool) {
+        guard on != fightsOn else { return }
+        UserDefaults.standard.set(on, forKey: "fights")
+        if on { net.start(name: myName) } else {
+            if !giftsOn { net.stop() }
+            throwTarget = nil
+        }
+        refreshMainMenu()
+    }
+
+    @objc func toggleSnowPlay() { setSnowPlay(!snowPlayOn) }
+    @objc func toggleMusic() { setMusic(!musicOn) }
+    @objc func toggleSantaSounds() {
+        let on = (UserDefaults.standard.object(forKey: "santaSounds") as? Bool) ?? true
+        UserDefaults.standard.set(!on, forKey: "santaSounds")
+        refreshMainMenu()
+    }
+    @objc func toggleLights() { setLights(!lightsOn) }
+    @objc func toggleElf() { setElf(!elfOn) }
+    @objc func toggleFrost() { setFrost(!frostOn) }
+    @objc func toggleFights() { setFights(!fightsOn) }
+
+    @objc func showDockHelper() { dockHelper.show() }
+
+    /// Show the Dock helper at startup if the Dock can't be read, once nothing else (like the welcome tips) is open
+    func offerDockHelper(tries: Int = 0) {
+        guard !AXIsProcessTrusted(), !UserDefaults.standard.bool(forKey: "dockHelperSnoozed"), tries < 60 else { return }
+        if NSApp.modalWindow != nil || dockHelper.isShowing {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.offerDockHelper(tries: tries + 1) }
+            return
+        }
+        dockHelper.show()
+    }
+
+    /// The Dock was just set up: a little party right on top of it
+    func celebrateDock() {
+        refreshMainMenu()
+        guard let sc = activeScene() else { return }
+        sc.updateDock()
+        sc.santa.celebrate("🎉 Snow now fits your Dock!")
     }
 
     @objc func togglePause() {
@@ -5948,6 +8235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Welcome to Snowgody ❄️"
         alert.informativeText = "It's snowing on your desktop! Here's what you can do:"
         let text = """
+        🎚️  Pick a mood in the ❄︎ menu: 🎄 Full Christmas (everything on), ☕️ Cozy & Quiet (no music or frost) or 💼 Work Mode (the snow just falls). Fine-tune single things under Customize
+
         ⚪  Roll a snowball: slide your mouse sideways over snow
         🎳  Push it: roll one snowball into another
         🖐️  Carry it: hold the left mouse button on a snowball and drag
@@ -5955,15 +8244,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🧤  Move a snowman: drag any part of it (hold ⌥ Option to take it apart)
         🧝  Meet the elf: he keeps the snow away from the clock. Poke him, or bury him in snow!
         🪟  Make snow fly: drag a window
-        ✨  Hang fairy lights: ❄︎ menu → Fairy Lights
         🧊  Leave your Mac alone and the screen frosts over from the edges. Click the ice to shatter it, or just keep working and it melts
-        🎯  Snowball fights: pick a friend on the same network under ❄︎ → Throw Snowballs At, then fling a snowball (or a whole snowman) hard
-        🔫  Artillery: you can build a machine gun and a cannon out of snowballs to power up your snowball fights. How? Figure it out!
-        🔨  Hammer: ❄︎ menu → Hammer. Click to smash snowmen, snowballs and snow guns, shatter all the frost at once, or bonk the elf. Turn it off in the menu to use your apps again
-        🎵  Music: a medley of upbeat carols (Jingle Bells, Deck the Halls, We Wish You a Merry Christmas) with sleigh bells and chimes plays while it snows. Mute it under ❄︎ → Christmas Music (or ⌘M while the menu is open)
-        💼  Work mode: ❄︎ menu → Snow Piles & Snowballs (or ⌘S while the menu is open). Turn it off and the snow just falls, nothing piles up and hovering never makes a snowball
 
-        Find everything under the ❄︎ in your menu bar. To get snow on the Dock too, allow this app in System Settings → Privacy & Security → Accessibility.
+        🎅  Gifts: ❄︎ → Send a Gift To → pick a teammate (or Yourself, to preview). Santa flies over their screen and drops it; they click the present to open it and can send a thank-you back
+        🤫  Secret Santa: tick it when sending a gift, and your name stays a secret until Christmas Day, when a sleigh flies by to reveal it
+        🛷  Sleigh messages: ❄︎ → Sleigh Message to Everyone. Santa flies your message across every teammate's screen on a banner
+        🎯  Snowball fights: ❄︎ → Team Fun → Throw Snowballs At → pick a teammate, then fling a snowball (or a whole snowman) hard
+        🔫  Artillery: you can build a machine gun and a cannon out of snowballs to power up your snowball fights. How? Figure it out!
+
+        🔨  Hammer: ❄︎ → Play → Hammer. Click to smash snowmen, snowballs and snow guns, shatter all the frost at once, or bonk the elf. Put it away from the top of the ❄︎ menu to use your apps again
+        🎵  Music: a medley of upbeat carols with sleigh bells plays in Full Christmas. Mute it with ❄︎ → Customize → Christmas Music. Santa's "Ho ho ho!" and sleigh bells have their own switch right below it
+
+        For snow on the Dock, Snowgody needs to see where the Dock is. If it can't, a ⚠️ line at the top of the ❄︎ menu walks you through it.
         """
         // The list scrolls inside a box that always fits on the screen, so the button stays reachable
         let w: CGFloat = 440
@@ -5996,25 +8288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let on = hammerItem.state != .on
         hammerItem.state = on ? .on : .off
         for s in scenes { s.setHammer(on) }
-    }
-
-    @objc func toggleLights() {
-        let on = lightsItem.state != .on
-        for s in scenes { s.setLights(on) }
-        lightsItem.state = on ? .on : .off
-    }
-
-    /// Work mode: switch this off and the snow just falls, nothing piles up and hovering makes no snowballs
-    @objc func toggleSnowPlay() {
-        let on = snowPlayItem.state != .on
-        for s in scenes { s.setSnowPlay(on) }
-        snowPlayItem.state = on ? .on : .off
-    }
-
-    @objc func toggleElf() {
-        let on = elfItem.state != .on
-        for s in scenes { s.setElf(on) }
-        elfItem.state = on ? .on : .off
+        refreshMainMenu()
     }
 
     @objc func screensChanged() {
@@ -6026,8 +8300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// The friend lists are filled in every time a menu opens, from whoever is around right now
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === mainMenu { refreshMainMenu(); return }
         menu.removeAllItems()
         let names = net.peers.keys.sorted()
+        if menu === giftMenu { buildGiftMenu(menu, names: names); return }
+        if menu === receivedMenu { buildReceivedMenu(menu); return }
         if menu === throwMenu {
             let none = NSMenuItem(title: "Nobody (keep them here)", action: #selector(pickTarget(_:)), keyEquivalent: "")
             none.target = self
@@ -6050,8 +8327,11 @@ extension AppDelegate: NSMenuDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)   // no Dock icon
-app.run()
+// Startup always runs on the main thread
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)   // no Dock icon
+    app.run()
+}
