@@ -187,6 +187,129 @@ let layers: [Layer] = [
     return SKTexture(image: img)
 }
 
+/// A big, detailed ice crystal: six arms with side branches, a faceted center, an icy glow.
+/// The branch layout is random, so no two look quite the same.
+@MainActor func makeCrystalTexture() -> SKTexture { SKTexture(image: makeCrystalImage()) }
+
+@MainActor func makeCrystalImage() -> NSImage {
+    let s: CGFloat = 192, R = s * 0.42
+    let spineW = R * rnd(0.035, 0.05)
+    let n = Int.random(in: 2...4)
+    let branches: [(at: CGFloat, len: CGFloat, w: CGFloat)] = (0..<n).map { k in
+        let a = 0.3 + 0.55 * CGFloat(k) / CGFloat(n) + rnd(-0.03, 0.03)
+        return (a * R, R * rnd(0.2, 0.34) * (1.1 - a * 0.7), spineW * rnd(0.6, 0.85))
+    }
+    let plate = Bool.random(), hexR = R * rnd(0.13, 0.2)
+    func hexagon(_ r: CGFloat, _ cx: CGFloat = 0, _ cy: CGFloat = 0) -> CGPath {
+        let h = CGMutablePath()
+        h.addLines(between: (0..<6).map { k in
+            let a = CGFloat(k) * .pi / 3 + .pi / 6
+            return CGPoint(x: cx + r * cos(a), y: cy + r * sin(a))
+        })
+        h.closeSubpath()
+        return h
+    }
+    let img = NSImage(size: NSSize(width: s, height: s), flipped: false) { _ in
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.translateBy(x: s / 2, y: s / 2)
+        // One arm pointing up; the crystal is six copies of it
+        let arm = CGMutablePath()
+        arm.addLines(between: [CGPoint(x: -spineW, y: 0), CGPoint(x: -spineW * 0.5, y: R * 0.9),
+                               CGPoint(x: 0, y: R), CGPoint(x: spineW * 0.5, y: R * 0.9), CGPoint(x: spineW, y: 0)])
+        arm.closeSubpath()
+        var etch: [(CGPoint, CGPoint)] = [(CGPoint(x: 0, y: hexR * 0.9), CGPoint(x: 0, y: R * 0.93))]
+        for b in branches {
+            for side: CGFloat in [-1, 1] {
+                let dx = side * sin(CGFloat.pi / 3), dy = cos(CGFloat.pi / 3)   // 60° off the spine, like real ice
+                let nx = -dy, ny = dx
+                let ex = dx * b.len, ey = b.at + dy * b.len
+                arm.addLines(between: [CGPoint(x: nx * b.w, y: b.at + ny * b.w),
+                                       CGPoint(x: ex + nx * b.w * 0.35, y: ey + ny * b.w * 0.35),
+                                       CGPoint(x: ex + dx * b.w * 1.4, y: ey + dy * b.w * 1.4),
+                                       CGPoint(x: ex - nx * b.w * 0.35, y: ey - ny * b.w * 0.35),
+                                       CGPoint(x: -nx * b.w, y: b.at - ny * b.w)])
+                arm.closeSubpath()
+                etch.append((CGPoint(x: 0, y: b.at), CGPoint(x: ex * 0.9, y: b.at + (ey - b.at) * 0.9)))
+            }
+        }
+        if plate { arm.addPath(hexagon(spineW * 2.6, 0, R * 0.84)) }
+        let all = CGMutablePath()
+        for k in 0..<6 { all.addPath(arm, transform: CGAffineTransform(rotationAngle: CGFloat(k) * .pi / 3)) }
+        all.addPath(hexagon(hexR))
+
+        // Cold blue glow around the whole shape
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: s * 0.05, color: CGColor(red: 0.5, green: 0.78, blue: 1, alpha: 0.95))
+        ctx.addPath(all)
+        ctx.setFillColor(CGColor(red: 0.78, green: 0.9, blue: 1, alpha: 1))
+        ctx.fillPath()
+        ctx.restoreGState()
+        // A thin blue rim (half of it gets covered by the body) so it stands out on light backgrounds too
+        ctx.addPath(all)
+        ctx.setStrokeColor(CGColor(red: 0.36, green: 0.6, blue: 0.92, alpha: 0.9))
+        ctx.setLineWidth(2.4)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+        // Icy body: bright at the heart, cooler blue toward the tips
+        ctx.saveGState()
+        ctx.addPath(all)
+        ctx.clip()
+        let cols = [CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                    CGColor(red: 0.84, green: 0.94, blue: 1, alpha: 1),
+                    CGColor(red: 0.62, green: 0.83, blue: 1, alpha: 1)] as CFArray
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cols, locations: [0, 0.45, 1]) {
+            ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: R, options: [])
+        }
+        ctx.restoreGState()
+        // Etched ridges along every spine and branch, and facets in the center
+        ctx.setLineCap(.round)
+        for k in 0..<6 {
+            ctx.saveGState()
+            ctx.rotate(by: CGFloat(k) * .pi / 3)
+            for (a, b) in etch {
+                ctx.setStrokeColor(CGColor(red: 0.4, green: 0.66, blue: 0.95, alpha: 0.8))
+                ctx.setLineWidth(1.1)
+                ctx.strokeLineSegments(between: [a, b])
+                // a white glint just beside each ridge catches the light
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.9))
+                ctx.setLineWidth(0.8)
+                ctx.strokeLineSegments(between: [CGPoint(x: a.x - 1.2, y: a.y), CGPoint(x: b.x - 1.2, y: b.y)])
+            }
+            ctx.setStrokeColor(CGColor(red: 0.45, green: 0.7, blue: 0.97, alpha: 0.7))
+            ctx.setLineWidth(0.9)
+            let c = CGPoint(x: hexR * 0.55 * cos(.pi / 6), y: hexR * 0.55 * sin(.pi / 6))
+            ctx.strokeLineSegments(between: [c, CGPoint(x: hexR * cos(.pi / 6), y: hexR * sin(.pi / 6))])
+            ctx.restoreGState()
+        }
+        ctx.addPath(hexagon(hexR * 0.55))
+        ctx.setStrokeColor(CGColor(red: 0.45, green: 0.7, blue: 0.97, alpha: 0.75))
+        ctx.setLineWidth(1)
+        ctx.strokePath()
+        return true
+    }
+    return img
+}
+
+/// Four-pointed sparkle that flashes on an ice crystal now and then
+@MainActor func makeGlintTexture() -> SKTexture {
+    let s: CGFloat = 48
+    let img = NSImage(size: NSSize(width: s, height: s), flipped: false) { _ in
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.translateBy(x: s / 2, y: s / 2)
+        ctx.setShadow(offset: .zero, blur: 4, color: CGColor(red: 0.7, green: 0.9, blue: 1, alpha: 1))
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        for k in 0..<4 {
+            ctx.saveGState()
+            ctx.rotate(by: CGFloat(k) * .pi / 2)
+            ctx.addLines(between: [CGPoint(x: -2.2, y: 0), CGPoint(x: 0, y: s * 0.46), CGPoint(x: 2.2, y: 0)])
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+        return true
+    }
+    return SKTexture(image: img)
+}
+
 // Snowball body: lit from the top-left, bluish shade at the bottom-right (this part never rotates)
 @MainActor func makeSnowballTexture() -> SKTexture {
     let s: CGFloat = 128
@@ -2484,6 +2607,10 @@ struct Outfit {
 
 final class SnowScene: SKScene {
     var flakes: [Flake] = []
+    var crystals: [(node: SKSpriteNode, vy: CGFloat, spin: CGFloat, sway: CGFloat, phase: CGFloat)] = []
+    var crystalWait = CGFloat.random(in: 8...25)
+    static let crystalTextures = (0..<6).map { _ in makeCrystalTexture() }
+    static let glintTexture = makeGlintTexture()
     var pool: [Flake] = []
     var piles: [Int: Pile] = [:]                 // window number -> snow on top of it
     var lastRect: [Int: CGRect] = [:]
@@ -5211,6 +5338,50 @@ final class SnowScene: SKScene {
         // Top up flakes (max 6 per frame so they don't appear in a row)
         let deficit = min(6, Cfg.targetFlakes - normal)
         if deficit > 0 { for _ in 0..<deficit { spawnFlake() } }
+        stepCrystals(dt, wind: wind)
+    }
+
+    /// Every half a minute or so a big, detailed ice crystal drifts down, slowly turning and sparkling
+    func stepCrystals(_ dt: CGFloat, wind: CGFloat) {
+        crystalWait -= dt
+        if crystalWait <= 0, Cfg.targetFlakes > 0 {
+            crystalWait = rnd(20, 50)
+            let n = SKSpriteNode(texture: SnowScene.crystalTextures.randomElement()!)
+            let d = rnd(38, 62)
+            n.size = CGSize(width: d, height: d)
+            n.position = CGPoint(x: rnd(d, size.width - d), y: size.height + d)
+            n.zRotation = rnd(0, .pi)
+            n.zPosition = 7.2
+            let glint = SKSpriteNode(texture: SnowScene.glintTexture)
+            glint.size = CGSize(width: d * 0.5, height: d * 0.5)
+            glint.blendMode = .add
+            glint.alpha = 0
+            n.addChild(glint)
+            // the sparkle hops to a random arm tip, flashes, and waits
+            glint.run(.repeatForever(.sequence([
+                .wait(forDuration: 1.2, withRange: 2),
+                .run { [weak glint] in
+                    let a = CGFloat(Int.random(in: 0..<6)) * .pi / 3 + .pi / 2
+                    glint?.position = CGPoint(x: cos(a) * d * 0.62, y: sin(a) * d * 0.62)
+                },
+                .group([.fadeIn(withDuration: 0.12), .scale(to: 1.2, duration: 0.12)]),
+                .group([.fadeOut(withDuration: 0.35), .scale(to: 0.3, duration: 0.35)]),
+            ])))
+            world.addChild(n)
+            crystals.append((n, rnd(26, 38), rnd(0.15, 0.4) * (Bool.random() ? 1 : -1), rnd(18, 30), rnd(0, 6.28)))
+        }
+        crystals.removeAll { c in
+            var p = c.node.position
+            p.x += (wind * 0.6 + sin(t * 0.7 + c.phase) * c.sway) * dt
+            p.y -= c.vy * dt
+            c.node.position = p
+            c.node.zRotation += c.spin * dt
+            // drifts in front of windows (too pretty to hide) and melts away on reaching the snow on the ground
+            let floor = ground.flatMap { g in g.col(at: p.x).map { g.surface($0) } } ?? 0
+            guard p.y < floor + c.node.size.height * 0.3 || p.y < -c.node.size.height else { return false }
+            c.node.run(.sequence([.group([.fadeOut(withDuration: 1.5), .scale(by: 0.85, duration: 1.5)]), .removeFromParent()]))
+            return true
+        }
     }
 }
 
